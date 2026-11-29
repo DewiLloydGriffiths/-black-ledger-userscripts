@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.34
+// @version      1.9.35
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -4273,6 +4273,20 @@
     const highCrimes=(state.crimes || []).filter(crime=>(Number(crime.difficulty) || plan.defs[crime.name]?.level)===8 && ['recruiting','planning'].includes(crime.status));
     const owners=new Set(highCrimes.filter(crime=>crime.slots?.some(slot=>slot.user?.id)).map(crime=>String(crime.id)));
     for(const fit of committed.values())if(fit.level===8)owners.add(String(fit.crimeId));
+    // A second OC already in stock can start if two otherwise-idle members
+    // can cover distinct initial roles after all existing commitments.
+    if(prefs.secondExistingL8){
+      if(!state.complete || highCrimes.length!==2 || owners.size!==1)return result;
+      const opening=highCrimes.find(crime=>!owners.has(String(crime.id)) && crime.slots?.length>=2 && crime.slots.every(slot=>slot.user===null));
+      if(!opening || plan.assignmentConflicts?.some(issue=>issue.destinations?.some(destination=>String(destination.crimeId)===String(opening.id))))return result;
+      const slots=plan.active.open.filter(slot=>String(slot.crimeId)===String(opening.id) && slot.startable && slot.opening && slot.expiresAt>prefs.asOf && !used.has(slot.key))
+        .map(slot=>({...slot,openingUnsupported:false,openingHoldReason:null}));
+      const matched=plannerAssignStaged(idle,slots,{...prefs,includeStale:false,maxOpeningStages:2},new Map(),committed);
+      if(matched.size!==2)return result;
+      result.crimeId=String(opening.id);
+      for(const [id,fit] of matched)result.placements.set(id,{...fit,assignmentPriority:3});
+      return result;
+    }
     const vacancies=plan.active.open.filter(slot=>slot.level===8 && !slot.openingUnsupported && !used.has(slot.key));
     const destinations=owners.size?owners:new Set(vacancies.map(slot=>String(slot.crimeId)));
     if(destinations.size!==1)return result;
@@ -4455,7 +4469,10 @@
         for(const id of plan.rebalanced.removedForecast)next.delete(id);
         for(const [id,fit] of plan.rebalanced.placements)now.set(id,fit);
       }
-      if([...now.values()].some(fit=>fit.l8PlacementPriority) || plan.idleL8Fallback.placements.size || plan.idleExistingFallback?.placements.size || plan.rebalanced?.placements.size){
+      const secondL8=plannerIdleL8Fallback(state,plan,{...prefs,secondExistingL8:true});
+      for(const [id,fit] of secondL8.placements)now.set(id,fit);
+      if(secondL8.placements.size)active.open=active.open.map(slot=>String(slot.crimeId)===secondL8.crimeId?{...slot,openingUnsupported:false,openingHoldReason:null}:slot);
+      if(secondL8.placements.size || [...now.values()].some(fit=>fit.l8PlacementPriority) || plan.idleL8Fallback.placements.size || plan.idleExistingFallback?.placements.size || plan.rebalanced?.placements.size){
         const filled=new Set([...now.values(),...next.values()].map(fit=>fit.key));
         plan.deferred=deferred.filter(slot=>!filled.has(slot.key));
         plan.staffingRisks=staffingRisks.filter(slot=>!filled.has(slot.key));
@@ -5392,7 +5409,7 @@
         html+='<p>Open OC Manager → Roster Planner. Review existing assignments, choose “No more spawning for this plan → review messages”, then prepare and review invitations. Send only after checking the recipients and roles. Scan OCs again after members join.</p>';
         if(quantity)html+='<p>'+escapeHtml('Additional starts to reassess afterwards: '+quantity+'. These use the remaining spare candidates; they are not a repeat of the OCs already scanned. Empty openings normally reserve only a starter and one follower, so other vacancies may remain.')+'</p>';
         else if(needed.highStart || advanceBatch || releaseStart)html+='<p>A further start is being assessed. Review existing assignments first, then reassess its staffing, timing and Scope.</p>';
-        else html+='<p>No additional supported spawn quantity is shown.</p>';
+        else html+='<p>'+escapeHtml(needed.blocker || 'No additional supported spawn quantity is shown.')+'</p>';
         return html;
       }
     }
@@ -5402,7 +5419,7 @@
     const decision=plannerSpawnQuantityDecision(needed,state,plan,prefs);
     const quantity=(needed.groups || []).map(g=>`${g.count} × ${g.label}`).join(' · ');
     const title=needed.trackingError?'Wait — scan before spawning':needed.crews.length?(decision.allowed?'Additional starts available: ':'Wait — ')+quantity:'No new OCs to spawn now';
-    const reason=needed.trackingError || (needed.crews.length && decision.allowed?'These are additional starts from the remaining spare candidates after accounting for scanned OCs and reservations. Spawn only one, then Scan OCs and review the actual assignments before spending again. A new scan recalculates demand; it is not a countdown of your previous request.':needed.crews.length?decision.reason.split(/\.(?:\s|$)/)[0]+'.':needed.fulfilled?'The previous spawn request is covered.': 'No additional bracket has confirmed crew coverage.');
+    const reason=needed.trackingError || (needed.crews.length && decision.allowed?'These are additional starts from the remaining spare candidates after accounting for scanned OCs and reservations. Spawn only one, then Scan OCs and review the actual assignments before spending again. A new scan recalculates demand; it is not a countdown of your previous request.':needed.crews.length?decision.reason.split(/\.(?:\s|$)/)[0]+'.':needed.fulfilled?'The previous spawn request is covered.': needed.blocker || 'No additional bracket has confirmed crew coverage.');
     return '<strong>'+escapeHtml(title)+'</strong><p>'+escapeHtml(reason)+'</p>';
   }
 
@@ -5567,6 +5584,17 @@
     if(!needed.trackingError && typeof plannerHighStart==='function')needed.highStart=plannerHighStart(state,plan,prefs,unusedNow,unusedSoon);
     needed.highEndHold=(state.crimes || []).some(c=>(Number(c.difficulty) || plan.defs[c.name]?.level)===8 && ['recruiting','planning'].includes(c.status));
     const spawnOpportunity=!needed.crews.length?plannerSpawnOpportunity(preparation,unusedNow,state,plan,prefs):null;
+    if(unusedNow.length && !needed.crews.length){
+      const openBrackets=(preparation.levels || []).filter(level=>level.level<7 || !needed.highEndHold);
+      const staffable=openBrackets.filter(level=>level.outcomes.length && level.outcomes.every(outcome=>outcome.daily?.complete && outcome.plannedUncertain===0)).sort((a,b)=>b.level-a.level);
+      if(plan.spawningBlocked)needed.blocker='Review unassessed OCs or invitation conflicts before spawning.';
+      else if(staffable.length){
+        const decision=plannerSpawnDecision({...staffable[0],allReliable:true},state,plan,prefs);
+        needed.blocker=decision.allowed?'Rescan and review existing commitments before spending on additional starts.':decision.reason;
+      }
+      else if(spawnOpportunity)needed.blocker=plannerSpawnLabel(spawnOpportunity)+' still needs a qualifying starter and next join for '+spawnOpportunity.unsupported.join(', ')+'.';
+      else needed.blocker='The spare pool has no verified initial pair for a selectable spawn bracket. Review bracket staffing and upcoming releases in Roster Planner.';
+    }
     const releaseStart=!needed.highStart && !needed.crews.length && !needed.trackingError && typeof plannerReleaseStart==='function'?plannerReleaseStart(state,plan,prefs,unusedNow,unusedSoon):null;
     const advanceBatch=releaseStart && typeof plannerAdvanceSpawnBatch==='function'?plannerAdvanceSpawnBatch(state,plan,prefs,unusedNow,unusedSoon,releaseStart):null;
     const personalStarts=plannerPersonalSpawnAssessments(unusedNow,prepHorizons,preparation,plan,state,{...prefs,memberReadyHours:Object.fromEntries(unusedSoon.map(member=>[String(member.id),Math.max(0,(plan.active.soon.get(String(member.id)).readyAt-(prefs.asOf ?? state.scannedAt))/3600000)]))});
@@ -9551,7 +9579,7 @@
       const id=String(member.id),observed=plannerObservation(id,slot.crime,slot.role,true),estimated=observed?null:plannerEstimatedRole(id,slot),match=plannerFit(id,slot,prefs);
       return {member_id:id,slot_key:slot.key,target:mainScriptTarget(slot.crime,slot.level,slot.weight,slot.roleCount,slot.role),level_floor:plannerLevelFloor(id,prefs),observed:observed?fit(observed):null,estimated:estimated?fit(estimated):null,eligible:!!match,owner:owners.get(slot.key) || null};
     }));
-    return {format:'black-ledger-planner-diagnostic-v1',manager_version:typeof GM_info!=='undefined'?String(GM_info.script?.version || '1.9.34'):'1.9.34',exported_at:new Date(now).toISOString(),
+    return {format:'black-ledger-planner-diagnostic-v1',manager_version:typeof GM_info!=='undefined'?String(GM_info.script?.version || '1.9.35'):'1.9.35',exported_at:new Date(now).toISOString(),
       snapshot:{...pick(state,['version','complete','shared','revision','scannedAt','scanStartedAt','factionId','viewerId']),
         members:(state.members || []).map(m=>({...pick(m,['id','name','is_in_oc','ocEligible']),status:pick(m.status,['state'])})),
         crimes:(state.crimes || []).map(crime=>({...pick(crime,['id','name','difficulty','status','isExpiring','ready_at','expired_at','pageScan','planningPhase','planningSecondsPerSlot','planningObservedAt']),slots:(crime.slots || []).map(slot=>({...pick(slot,['position','planningPercent','planningState']),position_info:pick(slot.position_info,['label']),user:slot.user===null?null:slot.user?pick(slot.user,['id','name']):undefined,item_requirement:pick(slot.item_requirement,['id'])}))})),
@@ -9564,7 +9592,7 @@
       releaseStart:assessment.releaseStart?{...pick(assessment.releaseStart,['startAt','level','label','scopeReady','scopeReason','canSpendNow','conditional']),currentIds:assessment.releaseStart.currentIds.map(String),releases:assessment.releaseStart.releases.map(row=>({...pick(row,['crimeId','crime','expectedAt']),memberIds:row.memberIds.map(String)})),outcomes:assessment.releaseStart.outcomes.map(outcome=>({crime:outcome.crime,level:outcome.level,schedule:outcome.schedule.map(row=>({...pick(row,['id','name','availableHours','joinByHours','expectedJoinAt','joinByAt','currentlyFree']),fit:fit(row.fit)}))}))}:null,
       highStart:assessment.needed.highStart?{...pick(assessment.needed.highStart,['count','level','label','l8Count','l8Limit','cost','remainingScope','reserve','conditional']),currentIds:assessment.needed.highStart.currentIds.map(String),outcomes:assessment.needed.highStart.outcomes.map(outcome=>({crime:outcome.crime,supported:outcome.supported,fits:outcome.fits.map(row=>({member_id:row.id,fit:fit(row.fit)}))}))}:null,
       advanceBatch:assessment.advanceBatch?{...pick(assessment.advanceBatch,['count','level','label','waiting','cap','totalCost','remainingScope','reserve','latestStartAt','conditional']),currentIds:assessment.advanceBatch.currentIds.map(String)}:null,
-      spawn:{crews:(assessment.needed.crews || []).map(crew=>({...pick(crew,['label','level','partial','readyHours']),ids:(crew.ids || []).map(String)})),brackets:(assessment.preparation?.levels || []).map(level=>({...pick(level,['level','dailyCovered','seeded']),outcomes:(level.outcomes || []).map(outcome=>({crime:outcome.crime,complete:outcome.daily?.complete===true,uncertain:outcome.plannedUncertain,schedule:(outcome.daily?.schedule || []).map(row=>({member_id:String(row.id),availableHours:row.availableHours,joinByHours:row.joinByHours,fit:fit(row.fit)}))}))}))}};
+      spawn:{...pick(assessment.needed,['blocker']),crews:(assessment.needed.crews || []).map(crew=>({...pick(crew,['label','level','partial','readyHours']),ids:(crew.ids || []).map(String)})),brackets:(assessment.preparation?.levels || []).map(level=>({...pick(level,['level','dailyCovered','seeded']),outcomes:(level.outcomes || []).map(outcome=>({crime:outcome.crime,complete:outcome.daily?.complete===true,uncertain:outcome.plannedUncertain,schedule:(outcome.daily?.schedule || []).map(row=>({member_id:String(row.id),availableHours:row.availableHours,joinByHours:row.joinByHours,fit:fit(row.fit)}))}))}))}};
   }
 
   function plannerDiagnosticSummary(diagnostic) {
@@ -9576,6 +9604,11 @@
     if(diagnostic.highStart)lines.push('L7 work needed: spawn one L7–8, then Fresh shared scan; '+diagnostic.highStart.remainingScope+' Scope remain; L8 stock '+diagnostic.highStart.l8Count+'/'+diagnostic.highStart.l8Limit+'. Unsupported L8 draws remain a risk.');
     if(diagnostic.advanceBatch)lines.push('Advance spawn batch: '+diagnostic.advanceBatch.count+' × '+diagnostic.advanceBatch.label+'; cost '+diagnostic.advanceBatch.totalCost+' Scope, '+diagnostic.advanceBatch.remainingScope+' remain; staffing conditional until scanned.');
     else if(diagnostic.releaseStart)lines.push('Conditional next start: '+diagnostic.releaseStart.label+' from '+new Date(diagnostic.releaseStart.startAt).toISOString()+'; verify release, Fresh shared scan and Scope before spawning.');
+    if(diagnostic.spawn?.blocker && !diagnostic.highStart && !diagnostic.releaseStart)lines.push('Spawn blocker: '+diagnostic.spawn.blocker);
+    for(const bracket of diagnostic.spawn?.brackets || []){
+      const gaps=bracket.outcomes.filter(outcome=>!outcome.complete || outcome.uncertain).map(outcome=>outcome.crime);
+      if(gaps.length)lines.push('L'+bracket.level+'–'+(bracket.level+1)+' initial pair missing: '+gaps.join(', '));
+    }
     for(const row of blocked){
       const id=String(row.member_id);lines.push('',`${names.get(id) || id} [${id}]`,row.text);
       for(const profile of snapshot.profiles.filter(profile=>String(profile.user_id)===id))lines.push(`Recorded: ${profile.crime} / ${profile.role}: ${profile.latest_cpr}% · ${profile.last_observed_at || 'undated'}`);

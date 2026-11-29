@@ -1,11 +1,11 @@
 {
-  "source_commit": "7ec6d572ead7fe7f6fc26dbdead09fc7f0f46aae",
+  "source_commit": "416c37ad920a9edab2d52d493841ecb3bd71a079",
   "scripts": [
     {
       "file": "manager.user.js",
       "greasyfork_id": "598010",
-      "version": "1.9.34",
-      "sha256": "f0019cd11557919aa9855137b49e4352e7dda92ba8455805077a5b8fe66c0a1b"
+      "version": "1.9.35",
+      "sha256": "7156f7fae986ce2f5eb4b0e38d9c4e9d0f0f5d6ff3944105620ce115986f88e3"
     },
     {
       "file": "smart.user.js",
