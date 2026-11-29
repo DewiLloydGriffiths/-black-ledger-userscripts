@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.37
+// @version      1.9.39
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -2899,7 +2899,7 @@
     if(!timeline)return '';
     const names=new Map((state.members || []).map(member=>[String(member.id),member.name || member.id]));
     const next=timeline.next;
-    return `<details class="blom-section" data-bl-disclosure-key="crew-release-timeline" open><summary><span>OC conveyor / crew releases</span><span class="blom-mini-badge">${timeline.counts.planning} planning · ${timeline.counts.recruiting} recruiting</span></summary><div class="blom-section-body"><p class="blom-placement-note">${next?`Next scanned crew timer ends in ${escapeHtml(plannerTime(next.expectedAt))}: ${escapeHtml(next.crime)} #${escapeHtml(next.crimeId)} · ${next.memberCount} joined members.`:'No full-crew release time is verified in this scan.'} A timer is an expected initiation/completion point, not proof that anyone is free. Only scanned full-crew timers within 24h feed the allocation forecast.</p>${timeline.rows.map(row=>{
+    return `<details class="blom-section" data-bl-disclosure-key="crew-release-timeline"><summary><span>OC conveyor / crew releases</span><span class="blom-mini-badge">${timeline.counts.planning} planning · ${timeline.counts.recruiting} recruiting</span></summary><div class="blom-section-body"><p class="blom-placement-note">${next?`Next scanned crew timer ends in ${escapeHtml(plannerTime(next.expectedAt))}: ${escapeHtml(next.crime)} #${escapeHtml(next.crimeId)} · ${next.memberCount} joined members.`:'No full-crew release time is verified in this scan.'} A timer is an expected initiation/completion point, not proof that anyone is free. Only scanned full-crew timers within 24h feed the allocation forecast.</p>${timeline.rows.map(row=>{
       const routes=[...plan.next].filter(([id])=>row.memberIds.includes(String(id)));
       return `<div class="blom-placement-note"><strong>${escapeHtml(row.crime)} #${escapeHtml(row.crimeId)}</strong> · ${row.memberCount} actually joined · ${row.vacancies} vacancies<br>${row.kind==='scanned'?'Expected crew timer end':row.kind==='conditional'?'Conditional earliest planning finish':row.kind==='overdue'?'Timer elapsed':'Timing unverified'}${row.expectedAt?': '+escapeHtml(new Date(row.expectedAt).toLocaleString('en-GB',{timeZone:'Europe/London',hour12:false}))+' · '+escapeHtml(plannerTime(row.expectedAt)):''}<br>${escapeHtml(row.reason)}${routes.length?routes.map(([id,fit])=>`<div class="blom-placement-meta">${escapeHtml(names.get(String(id)) || id)} → L${fit.level} ${escapeHtml(fit.crime)} #${escapeHtml(fit.crimeId)} · ${escapeHtml(prettyRole(fit.role))} · join by ${escapeHtml(plannerTime(fit.joinByAt))}</div>`).join(''):row.kind==='scanned'?'<div class="blom-placement-meta">No next-role allocation for this release yet; role CPR, timing and commitments still apply.</div>':''}</div>`;
     }).join('')}</div></details>`;
@@ -5633,22 +5633,38 @@
     return {unusedNow,unusedSoon,needed,preparation,spawnOpportunity,releaseStart,advanceBatch,personalStarts};
   }
 
+  function plannerCompactSpawnStatus({needed,releaseStart,advanceBatch},state,plan,prefs) {
+    if(needed.trackingError)return 'Scan OCs for spawn advice';
+    if(needed.highStart)return 'Spawn 1 × '+needed.highStart.label+' · review risk';
+    if(advanceBatch)return 'Spawn '+advanceBatch.count+' × '+advanceBatch.label;
+    if(needed.crews.length){
+      const decision=plannerSpawnQuantityDecision(needed,state,plan,prefs);
+      return decision.allowed && needed.groups.length?'Spawn '+needed.groups.map(group=>group.count+' × '+group.label).join(' + '):'Spawn on hold';
+    }
+    if(releaseStart)return 'Wait for crew release';
+    if(needed.bestFitDraw)return 'Consider 1 × '+plannerSpawnLabel(needed.bestFitDraw)+' · review risk';
+    return needed.blocker && !needed.fulfilled?'Spawn on hold':'No spawn needed';
+  }
+
   function renderInlineSpawn(model,anchor,unscanned) {
     let box=document.getElementById('blom-inline-spawn');
-    if(!box){box=document.createElement('section');box.id='blom-inline-spawn';anchor.after(box);}
+    if(!box){
+      box=document.createElement('section');
+      box.id='blom-inline-spawn';
+      box.setAttribute('role','status');
+    }
     if(box.previousElementSibling!==anchor)anchor.after(box);
-    let html='<strong>New OC suggestions</strong>';
-    if(plannerBusy || plannerError || !model || unscanned){
-      html+='<p>'+escapeHtml(unscanned?'New OC detected — scan both lists again before spawning.':inlineScanMessage())+'</p>';
-    }else{
+
+    let text='No spawn needed';
+    if(plannerBusy)text='Scanning OCs…';
+    else if(plannerError || !model || unscanned)text='Scan OCs for spawn advice';
+    else{
       const prefs={...model.state.prefs,asOf:model.state.scannedAt,spawnBrackets:true,spawnBudget:applyLiveScopeBudget(model.state.prefs),learning:model.state.learning || []};
       const signature=JSON.stringify(prefs.spawnBudget);
       if(model.spawnBudgetSignature!==signature || !model.spawnAssessment){model.spawnAssessment=plannerSpareSpawnAssessment(model.plan,model.state,prefs);model.spawnBudgetSignature=signature;}
-      const {needed,releaseStart,advanceBatch}=model.spawnAssessment;
-      html=plannerSpawnSummaryCard(needed,model.state,model.plan,prefs,releaseStart,advanceBatch);
-
+      text=plannerCompactSpawnStatus(model.spawnAssessment,model.state,model.plan,prefs);
     }
-    if(box.innerHTML!==html)box.innerHTML=html;
+    if(box.textContent!==text)box.textContent=text;
   }
 
   function plannerCompletionText(row) {
@@ -5944,7 +5960,7 @@
         const outcomeDetails=outcomes=>outcomes.map(o=>`<div style="padding:8px 0;border-top:1px solid #344650"><strong>${escapeHtml(o.crime)}</strong> · ${o.filled}/${o.total} roles now · ${o.daily.complete?'Crew of '+o.daily.required+' stage'+(o.daily.required===1?'':'s')+' supported':`Next unfilled deadline: +${o.daily.nextDeadline}h`} · ${o.daily.remainingRoles} later roles unresolved${o.missing.length?` · gaps now: ${o.missing.map(prettyRole).map(escapeHtml).join(', ')}`:''}${[...o.plannedCrew].map(([id,fit])=>{const member=[...unusedNow,...unusedSoon].find(m=>String(m.id)===id),soon=plan.active.soon.get(id);return `<div class="blom-placement-meta">${escapeHtml(prettyRole(fit.role))} · ${escapeHtml(member?.name || id)} · ${unusedNow.some(m=>String(m.id)===id)?'Available now':soon?'Expected free in '+escapeHtml(plannerTime(soon.readyAt)):'Future availability unknown'} · join by +${o.daily.schedule.find(row=>row.id===String(id))?.joinByHours ?? '?'}h · ${fit.kind==='Estimated'?'provisional ~':''}${formatCpr(fit.cpr)} CPR / target ${fit.target}%</div>`;}).join('')}${l.level>=7?`<div class="blom-placement-note">${o.plannedRobust?'Backup crew available':'No confirmed backup crew'}</div>`:''}${o.plannedUncertain?'<div class="blom-spawn-warning">Verify CPR: estimated, stale or undated readings.</div>':''}</div>`).join('');
         return `<tr><td><strong>${plannerSpawnLabel(l)}</strong></td><td><strong>${quantity?'× '+quantity.count:'—'}</strong>${quantity?.partial?`<div class="blom-placement-note">${quantity.partial} conditional</div>`:''}${plans.length?`<details data-bl-disclosure-key="spawn-${l.level}-starters"><summary>Planned starters</summary>${plans.map(c=>{const m=unusedNow.find(m=>String(m.id)===c.starter.id);return `<div>${escapeHtml(m?.name || c.starter.id)} · ${escapeHtml(c.starter.crime)} · ${escapeHtml(prettyRole(c.starter.role))} · ${formatCpr(c.starter.cpr)} CPR</div>`;}).join('')}</details>`:''}</td><td>${plannerScopeCost(l)}</td><td>${l.seeded}/${l.outcomes.length}</td><td>${l.dailyCovered}/${l.outcomes.length}</td><td>${assessment}<details data-bl-disclosure-key="spawn-${l.level}-arrivals"><summary>Starter crews and expected arrivals</summary>${outcomeDetails(l.outcomes)}</details>${plans.length>1?`<details data-bl-disclosure-key="spawn-${l.level}-additional"><summary>Additional planned OCs (${plans.length-1})</summary>${plans.slice(1).map((c,i)=>`<strong>OC ${i+2}${c.partial?' · conditional':''}</strong>${outcomeDetails(c.outcomes)}`).join('')}</details>`:''}</td></tr>`;
       }).join('');
-      return `<section class="blom-section blom-spawn-section"><div class="blom-section-body blom-spawn-summary">${plannerSpawnSummaryCard(needed,plannerState,plan,prefs,releaseStart,advanceBatch)}</div><details class="blom-inline-details"><summary>Staffing details</summary><details class="blom-section" open><summary><span>Prepare new OCs</span><span class="blom-mini-badge ${needed.crews.some(c=>c.partial)?'blom-warn':''}">${needed.highStart?'One L7-seeking draw':advanceBatch?advanceBatch.count+' advance spawns':needed.crews.length?needed.crews.length+' estimated · '+(needed.crews.some(c=>c.partial)?'review gaps':'review Scope'):releaseStart?'Conditional crew-release plan':spawnOpportunity?'Best-fit option · review risk':'No supported start'}</span></summary><div class="blom-section-body">
+      return `<details class="blom-section blom-spawn-section" data-bl-disclosure-key="planner-spawn-details"><summary>Staffing details</summary><div class="blom-section-body blom-spawn-summary">${plannerSpawnSummaryCard(needed,plannerState,plan,prefs,releaseStart,advanceBatch)}</div><details class="blom-section" open><summary><span>Prepare new OCs</span><span class="blom-mini-badge ${needed.crews.some(c=>c.partial)?'blom-warn':''}">${needed.highStart?'One L7-seeking draw':advanceBatch?advanceBatch.count+' advance spawns':needed.crews.length?needed.crews.length+' estimated · '+(needed.crews.some(c=>c.partial)?'review gaps':'review Scope'):releaseStart?'Conditional crew-release plan':spawnOpportunity?'Best-fit option · review risk':'No supported start'}</span></summary><div class="blom-section-body">
         ${needed.highStart?'<p class="blom-placement-note">L7-seeking advice accepts random L8 risk; assess every draw and stop at two live L8s. Existing L8 allocation remains conservative.</p>':needed.highEndHold?'<p class="blom-placement-note">No L7-seeking start clears staffing, Scope and the two-L8 stock limit. Existing L8 allocation remains conservative.</p>':''}
         <details class="blom-inline-details" data-bl-disclosure-key="spawn-reservations"><summary>Existing reservations</summary><div class="blom-placement-note">${plan.available.filter(m=>plan.coverageReservations?.has(String(m.id))).length} free members and ${[...(plan.coverageReservations?.keys() || [])].filter(id=>!plan.available.some(m=>String(m.id)===id)).length} future arrivals reserved for later stages in existing OCs. These reservations are excluded from new crews.</div>${[...(plan.coverageReservations || new Map())].map(([id,fit])=>`<div class="blom-placement-note">${escapeHtml(plan.upcoming.find(m=>String(m.id)===id)?.name || id)} · L${fit.level} ${escapeHtml(fit.crime)} #${escapeHtml(fit.crimeId)} · ${escapeHtml(prettyRole(fit.role))} · conditional join by ${escapeHtml(plannerTime(fit.joinByAt))}</div>`).join('')}</details>
         ${plan.spawningBlocked?'<div class="blom-alert blom-alert-bad"><strong>Hold new spawns — unresolved checks.</strong> '+(plan.unassessedExisting.length?plan.unassessedExisting.length+' OCs need their levels or definitions checked. ':'')+'Resolve checks that cannot be isolated to held members, then rescan.</div>':plan.assignmentConflicts?.length?'<p class="blom-placement-note">'+plan.assignmentConflicts.length+' invitation issues need review. Affected members remain held out; these new-start plans use only independent spare candidates.</p>':''}
@@ -5961,7 +5977,7 @@
 
         <p class="blom-muted">Existing sent invitations remain commitments. Cover existing joins first and prefer timely finishers as followers. Later roles and future arrivals remain conditional. ${needed.highStart?'L7-seeking advice permits one random high-bracket draw with scored L7 pairs and an explicit L8 risk. Scan each actual outcome before any further spending; stop at two live L8s and keep the Scope reserve.':advanceBatch?'The advance batch permits the displayed L5–6 quantity before crew releases, within the Scope reserve. Spawn the batch and scan its actual roles and countdowns before considering more.':'Ordinary starts require a current starter and a distinct next join. Spawn one, check its actual roles and rescan before the next.'} Torn chooses the crime; do not keep spawning to obtain a particular outcome. Future completion times may change.</p>
         </details>
-      </div></details></details></section>`;
+      </div></details></details>`;
     }
     const exactGroups=plannerAssignmentGroups(plan.now,plan.available);
     const futureGroups=plannerAssignmentGroups(plan.next,plan.upcoming);
@@ -5983,21 +5999,18 @@
             `<div class="blom-assignment-row"><span class="blom-role-label">${escapeHtml(prettyRole(row.fit.role))}</span><span class="blom-assignee">${person(row.member)}${future?`<small class="blom-placement-note">Expected free in ${escapeHtml(plannerTime(plan.active.soon.get(String(row.member.id)).readyAt))}</small>`:''}</span><span class="blom-cpr-pill">${row.fit.trialPlacement?'Provisional trial ~':row.fit.kind==='Estimated'?'Provisional ~':''}${formatCpr(row.fit.cpr)} CPR</span>${row.fit.estimatedFrom?`<small class="blom-placement-note">${escapeHtml(row.fit.source)}</small>`:''}${row.fit.l8Shortfall?`<small class="blom-placement-note">L8 near target: ${row.fit.l8Shortfall} point(s) below ${row.fit.target}% target · accepted within 3 points</small>`:''}${row.fit.l8PlacementPriority?`<small class="blom-placement-note">Priority L8 · estimated queue wait ${Number.isFinite(row.fit.queueWaitHours)?row.fit.queueWaitHours.toFixed(1)+'h':'unknown'}</small>`:''}${row.fit.idleL8Fallback?`<small class="blom-placement-note">Last-resort L8 · estimated queue wait ${Number.isFinite(row.fit.queueWaitHours)?row.fit.queueWaitHours.toFixed(1)+'h':'unknown'}</small>`:''}</div>`).join('')}</div></div>`).join('')+'</div>').join('');
     }
     const availableCount=plannerState.diagnostics && plannerState.diagnostics.expectedUnassigned!==0 && plannerState.diagnostics.foundUnassigned===0?'?':plan.available.length;
-    const topSpawn=needed.crews.length?needed.assessment?.levels.find(l=>l.level===needed.crews[0].level) || null:null;
     const spawnReview=refreshPlannerSpawnReview(plannerState,prefs);
     results.innerHTML=`
-      <div class="blom-spawn-review"><strong>1. Review spawning before mailing</strong><p>${spawnReview.approved?'Spawn review complete for this plan. Review the final assignments below.':'Message preparation is locked until you settle the spawn decision. Review crew coverage, Scope and conflicts below. If you spawn, spawn one OC and run a fresh shared scan before deciding again.'}</p><p>${topSpawn?`Bracket to review: ${escapeHtml(plannerSpawnLabel(topSpawn))}. Staffing coverage is not permission to spend; check the Scope and conflict guidance.`:needed.highStart?'Spawn one L7–8 for L7 work, then scan. An L8 draw remains a staffing risk.':'No new OCs to spawn now. Check Staffing details for the reasons.'}</p><button type="button" id="blom-review-spawning">Show spawn assessment</button> <button type="button" id="blom-confirm-spawn-review">${spawnReview.approved?'Review messages →':'No more spawning for this plan → review messages'}</button></div>
+      <div class="blom-spawn-review"><strong>${escapeHtml(plannerCompactSpawnStatus({needed,releaseStart,advanceBatch},plannerState,plan,prefs))}</strong><button type="button" id="blom-review-spawning">Spawn details</button> <button type="button" id="blom-confirm-spawn-review">${spawnReview.approved?'Review messages →':'No more spawning → review messages'}</button></div>
 
       <div class="blom-planner-dashboard">
         <div class="blom-stat"><strong>${availableCount}</strong><span>Unassigned now</span></div>
         <div class="blom-stat"><strong>${plan.forecast.within12.length+plan.forecast.within24.length}</strong><span>Free ≤24h</span></div>
         <div class="blom-stat"><strong>${allAssignmentGroups.length}</strong><span>OCs to fill</span></div>
-        <div class="blom-stat blom-stat-accent"><strong>${needed.highStart?'L7–8':topSpawn?plannerSpawnLabel(topSpawn):'—'}</strong><span>${needed.highStart?'One L7-seeking draw':needed.crews.length?'New OCs supported':'No new spawn needed'}</span></div>
       </div>
-      ${renderPlannerReleaseTimeline(plannerState,plan)}
-      ${unassessedNotice}${stallPanel}${rescuePanel}
+      ${unassessedNotice}${rescuePanel}
       ${plan.acceptedInvitations?.length?`<div class="blom-alert"><strong>Invitations kept by management</strong>${plan.acceptedInvitations.map(c=>`<p>${escapeHtml(plannerState.members?.find(m=>String(m.id)===c.id)?.name || c.id)} · ${c.destinations.map(d=>`${escapeHtml(d.crime)} #${escapeHtml(d.crimeId)} · ${escapeHtml(d.role)}`).join("; ")} · ${c.cpr}% CPR / ${c.target}% target. Original invitation honoured across your devices; member and role remain reserved. <button type="button" data-invitation-member="${escapeHtml(c.id)}" data-invitation-decision="release">Release invitation and replan</button></p>`).join("")}</div>`:""}
-      ${plan.active.completion?.length?`<div class="blom-alert"><strong>Can we complete the current OCs?</strong><p>This report checks complete crew coverage using distinct available members or verified arrivals within 24 hours. L8 accepts the best available CPR within 3 points below target; other levels keep their normal target. Missing later coverage is a warning; suitable existing roles can still receive join recommendations. Joined members stay in their roles; sent invitations remain commitments.</p>${plan.active.completion.map(row=>`<p><strong>${escapeHtml(row.crime)} #${escapeHtml(row.crimeId)} — ${row.complete?'Completion supported':'Later staffing unresolved'}</strong><br>${row.occupied}/${row.total} occupied · ${row.qualified}/${row.occupied} occupied roles meet planning policy · ${row.covered}/${row.total} roles supported.${row.issues.length?'<br>'+row.issues.map(escapeHtml).join('; '):''}</p>`).join('')}</div>`:''}
+
       ${plan.spawnReservation?.level?`<div class="blom-alert">Preserving ${plan.protectedHigh.size} members across ${plan.spawnReservation.count || 1} supported high-level start(s), including ${escapeHtml(plannerSpawnLabel(plan.spawnReservation.level))}. Each has a starter now and a distinct next join by 24h. Later roles and backup remain to be reassessed; this is not full-crew coverage. Spawn one and rescan.</div>`:''}
       ${plannerState.autoReleasedInvitations?.length?`<p class="blom-placement-note">Automatically released ${plannerState.autoReleasedInvitations.length} outdated invitation reservation(s) after confirmed joins. Sent history is retained; replacement messages still need review and sending.</p>`:''}
       ${plan.assignmentConflicts?.length?`<div class="blom-alert blom-alert-bad"><strong>Assignment / spawn trade-offs</strong>${plan.assignmentConflicts.map(c=>`<p>${c.destinations?.length?`<strong>Sent invitation: ${c.destinations.map(d=>`${escapeHtml(d.crime)} #${escapeHtml(d.crimeId)} · ${escapeHtml(d.role)}`).join('; ')}</strong><br>`:''}${c.slot?`${escapeHtml(c.slot.crime)} #${escapeHtml(c.slot.crimeId)} · ${escapeHtml(prettyRole(c.slot.role))}: `:''}${escapeHtml(c.reason)}${(c.ids || (c.id?[c.id]:[])).length?` Members: ${(c.ids || [c.id]).map(id=>escapeHtml(plannerState.members?.find(m=>String(m.id)===id)?.name || id)).join(', ')}.`:''}${c.action?`<br>Next step: ${escapeHtml(c.action)}<br>This member is held out of new assignments and spawn crews. Independent spare-member starts remain eligible; this invitation still needs review.`:''}${c.id && c.destinations?.length?`<br><button type="button" data-invitation-member="${escapeHtml(c.id)}" data-invitation-decision="release">Release invitation and replan</button>${c.canKeep?` <button type="button" data-invitation-member="${escapeHtml(c.id)}" data-invitation-decision="keep">Keep this invitation</button>`:''}<br><small>Decision syncs across your devices. Sent history is preserved; no message is sent.</small>`:''}</p>`).join('')}</div>`:''}
@@ -6014,7 +6027,7 @@
       <details class="blom-section blom-main-section" tabindex="-1" open>
         <summary><span>Optimised assignments</span><span class="blom-mini-badge blom-good">${allAssignmentGroups.length} OC${allAssignmentGroups.length===1?'':'s'}</span></summary>
         <div class="blom-section-body">
-          <div class="blom-section-intro">${plan.available.length} free now: ${plan.now.size} assigned roles · ${newStartCandidates} proposed new-start candidates · ${managerActions} manager actions required. ${plan.next.size} future assignments are members still in other OCs. Priority: urgent existing gaps → existing stages within 48 hours → supported starts → qualifying existing queue fallback → single-L8 fallback. Every free member has a work order below. Only actual allocated roles are included in messages; new starts require Scope review, spawning and a fresh scan.</div>
+          <div class="blom-section-intro">${plan.now.size} assigned now · ${plan.next.size} future${newStartCandidates?' · '+newStartCandidates+' spawn candidates':''}${managerActions?' · '+managerActions+' need review':''}</div>
           <label>Prepare messages for <select id="blom-planner-message-scope"><option value="now" ${!messageFuture?'selected':''}>Assigned now (${plan.now.size} recipients)</option><option value="future" ${messageFuture?'selected':''}>Future assignments (${plan.next.size} recipients)</option></select></label>
           ${messageGroups.length?`<div class="blom-newsletter-card"><div class="blom-newsletter-head"><div><strong>Newsletter</strong><span>${assignedAllIds.size} ${messageFuture?'future':'assigned-now'} message recipient${assignedAllIds.size===1?'':'s'}</span></div><span class="blom-mini-badge ${nativeGroupExact?'blom-good':'blom-warn'}">${nativeGroupExact?'Native group matches':'Exact list needed'}</span></div>
           <div class="blom-newsletter-note">${nativeGroupExact?`All ${availableIds.size} scanned available members have assignments. Recheck Torn\u2019s current recipient list before using its Not in an Organized Crime filter.`:`The scanned available-now list (${availableIds.size}) ${nativeExtra?`contains ${nativeExtra} extra member${nativeExtra===1?'':'s'}`:'does not include future-assignment members'}. For an exact send, use the copied recipient list rather than trusting that native filter.`}</div>
@@ -6024,7 +6037,7 @@
             ${messageFuture?'<p class="blom-placement-note">These members are still in an OC. Check the expected availability time before asking them to join.</p>':''}
             ${assignmentCards(messageGroups,messageFuture)}
           </div>
-          ${workOrders.length?`<details class="blom-inline-details" data-bl-disclosure-key="assignment-spare-options" open><summary>Work order for every free member (${workOrders.length})</summary><p class="blom-placement-note">Match individual CPR and level first. Cover urgent gaps, then uncovered stages within 48 hours, then supported starts, then qualifying existing queue placements for otherwise idle members. Blocked placements require manager action; they are not completed assignments. New-crime alternatives share the same pool.</p><div class="blom-planner-scroll"><table class="blom-planner-table"><thead><tr><th>Member</th><th>Priority and next action</th></tr></thead><tbody>${workOrders.map(row=>`<tr><td class="blom-member-cell">${person(row.member)}<div class="blom-placement-note">${(()=>{const level=plannerLevelFloor(String(row.member.id),prefs);return level.highest?'Recorded L'+level.highest+' · minimum L'+level.minimum:'Recorded level unknown';})()}</div></td><td><div class="blom-placement-title">${row.priority===5?'Action required':'Priority '+row.priority}</div><div class="blom-placement-note">${escapeHtml(row.text)}</div>${row.kind==='assigned'?suggestion(plan.now.get(String(row.member.id)),row.member):suggestion(null,row.member)+spareMemberOptions(row.member)}</td></tr>`).join('')}</tbody></table></div></details>`:''}
+
         </div>
       </details>
 
@@ -6043,9 +6056,19 @@
         </div>
       </details>
 
+      <details class="blom-section" data-bl-disclosure-key="planner-audit-details">
+        <summary>Planning details</summary>
+        <div class="blom-section-body">
+          ${renderPlannerReleaseTimeline(plannerState,plan)}
+          ${stallPanel}
+          ${workOrders.length?`<details class="blom-inline-details" data-bl-disclosure-key="assignment-spare-options"><summary>Member levels and work orders (${workOrders.length})</summary><div class="blom-planner-scroll"><table class="blom-planner-table"><thead><tr><th>Member</th><th>Priority and next action</th></tr></thead><tbody>${workOrders.map(row=>`<tr><td class="blom-member-cell">${person(row.member)}<div class="blom-placement-note">${(()=>{const level=plannerLevelFloor(String(row.member.id),prefs);return level.highest?'Recorded L'+level.highest+' · minimum L'+level.minimum:'Recorded level unknown';})()}</div></td><td><div class="blom-placement-title">${row.priority===5?'Action required':'Priority '+row.priority}</div><div class="blom-placement-note">${escapeHtml(row.text)}</div>${row.kind==='assigned'?suggestion(plan.now.get(String(row.member.id)),row.member):suggestion(null,row.member)+spareMemberOptions(row.member)}</td></tr>`).join('')}</tbody></table></div></details>`:''}
+          ${plan.active.completion?.length?`<div class="blom-alert"><strong>Can we complete the current OCs?</strong><p>This report checks complete crew coverage using distinct available members or verified arrivals within 24 hours. L8 accepts the best available CPR within 3 points below target; other levels keep their normal target. Missing later coverage is a warning; suitable existing roles can still receive join recommendations. Joined members stay in their roles; sent invitations remain commitments.</p>${plan.active.completion.map(row=>`<p><strong>${escapeHtml(row.crime)} #${escapeHtml(row.crimeId)} — ${row.complete?'Completion supported':'Later staffing unresolved'}</strong><br>${row.occupied}/${row.total} occupied · ${row.qualified}/${row.occupied} occupied roles meet planning policy · ${row.covered}/${row.total} roles supported.${row.issues.length?'<br>'+row.issues.map(escapeHtml).join('; '):''}</p>`).join('')}</div>`:''}
+        </div>
+      </details>
+
       <div class="blom-spawn-stack">
         ${preparationSection()}
-        <div class="blom-spawn-review blom-spawn-review-finish"><strong>Finished checking the spawn assessment?</strong><p>If you spawned an OC, run a fresh shared scan first. Otherwise continue to the final assignments and messages.</p><button type="button" id="blom-finish-spawn-review">${spawnReview.approved?'Review messages →':'Spawn review complete → review messages'}</button></div>
+        <div class="blom-spawn-review blom-spawn-review-finish"><button type="button" id="blom-finish-spawn-review">${spawnReview.approved?'Review messages →':'Spawn review complete → review messages'}</button></div>
       </div>`;
     body.querySelector('#blom-planner-message-scope').onchange = event => {
       blStorageSet(PLANNER_PREFS,JSON.stringify({...readJSON(PLANNER_PREFS,{}),messageScope:event.target.value}));
@@ -9611,7 +9634,7 @@
       const id=String(member.id),observed=plannerObservation(id,slot.crime,slot.role,true),estimated=observed?null:plannerEstimatedRole(id,slot),match=plannerFit(id,slot,prefs);
       return {member_id:id,slot_key:slot.key,target:mainScriptTarget(slot.crime,slot.level,slot.weight,slot.roleCount,slot.role),level_floor:plannerLevelFloor(id,prefs),observed:observed?fit(observed):null,estimated:estimated?fit(estimated):null,eligible:!!match,owner:owners.get(slot.key) || null};
     }));
-    return {format:'black-ledger-planner-diagnostic-v1',manager_version:typeof GM_info!=='undefined'?String(GM_info.script?.version || '1.9.37'):'1.9.37',exported_at:new Date(now).toISOString(),
+    return {format:'black-ledger-planner-diagnostic-v1',manager_version:typeof GM_info!=='undefined'?String(GM_info.script?.version || '1.9.39'):'1.9.39',exported_at:new Date(now).toISOString(),
       snapshot:{...pick(state,['version','complete','shared','revision','scannedAt','scanStartedAt','factionId','viewerId']),
         members:(state.members || []).map(m=>({...pick(m,['id','name','is_in_oc','ocEligible']),status:pick(m.status,['state'])})),
         crimes:(state.crimes || []).map(crime=>({...pick(crime,['id','name','difficulty','status','isExpiring','ready_at','expired_at','pageScan','planningPhase','planningSecondsPerSlot','planningObservedAt']),slots:(crime.slots || []).map(slot=>({...pick(slot,['position','planningPercent','planningState']),position_info:pick(slot.position_info,['label']),user:slot.user===null?null:slot.user?pick(slot.user,['id','name']):undefined,item_requirement:pick(slot.item_requirement,['id'])}))})),
