@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.41
+// @version      1.9.42
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -3021,9 +3021,16 @@
       }
       const missing=vacancies.filter(v=>!allowed.has(v.key)).map(v=>prettyRole(v.role));
       if(missing.length)issues.push('Missing suitable members: '+missing.join(', '));
+      const occupants=new Set(slots.filter(slot=>slot.user?.id).map(slot=>String(slot.user.id)));
+      // Look beyond the allocation window before warning that a role has no known fit.
+      const rolesWithoutCandidates=managed && missing.length && state.members?.length
+        ? pending.filter(slot=>!allowed.has(slot.key) && !state.members.some(member=>
+          member.ocEligible!==false && !occupants.has(String(member.id)) && plannerFit(String(member.id),slot,prefs)
+        )).map(slot=>prettyRole(slot.role))
+        : [];
       const complete=issues.length===0 && qualified+allowed.size===slots.length;
       if(complete && managed){for(const id of allowed.values())claimed.add(id);if(level===8)highCommitted=true;}
-      rows.push({crimeId:String(crime.id),crime:crime.name,level:Number(crime.difficulty)||def?.level,total:slots.length,occupied,qualified,covered:qualified+allowed.size,complete,issues,allowed});
+      rows.push({crimeId:String(crime.id),crime:crime.name,level:Number(crime.difficulty)||def?.level,total:slots.length,occupied,qualified,covered:qualified+allowed.size,complete,issues,allowed,rolesWithoutCandidates});
     }
     return rows;
   }
@@ -5667,22 +5674,17 @@
     if(box.textContent!==text)box.textContent=text;
   }
 
-  function plannerCompletionText(row) {
-    if(!row)return 'Completion unverified — run Scan OCs for current staffing checks.';
-    return `${row.complete?'Completion supported':'Later staffing unresolved · suitable joins can still be recommended'} — ${row.occupied}/${row.total} occupied; ${row.qualified}/${row.occupied} occupied roles meet planning policy; ${row.covered}/${row.total} roles supported.`+
-      (row.issues.length?' '+row.issues.join('; '):' Future arrivals remain conditional. Staffing coverage is not a success prediction.');
-  }
-
   function renderInlineCompletion(root,model,crimeId) {
     const id='blom-inline-completion-'+crimeId;
     let box=document.getElementById(id);
+    const row=model?.plan.active.completion?.find(r=>r.crimeId===String(crimeId));
+    if(!row?.rolesWithoutCandidates?.length){box?.remove();return;}
     if(!box){box=document.createElement('section');box.id=id;box.dataset.crimeId=String(crimeId);box.className='blom-inline-completion';box.setAttribute('role','status');}
     // Outside Torn's card: its native first-child effects can tint/overlay our notice.
     if(box.nextElementSibling!==root)root.before(box);
-    const row=model?.plan.active.completion?.find(r=>r.crimeId===String(crimeId));
-    const text=plannerCompletionText(row);
+    const text='No known candidate for '+row.rolesWithoutCandidates.join(', ')+'.';
     if(box.textContent!==text)box.textContent=text;
-    const colour=row?.complete?'#8be0ac':'#ffd08a';
+    const colour='#ffd08a';
     box.style.cssText=`display:block!important;box-sizing:border-box!important;margin:8px!important;padding:10px!important;background:#20303a!important;background-image:none!important;opacity:1!important;filter:none!important;box-shadow:none!important;isolation:isolate!important;position:relative!important;color:${colour}!important;-webkit-text-fill-color:${colour}!important;border:1px solid ${colour}!important;border-radius:6px!important;font:13px/1.5 sans-serif!important;white-space:normal!important;overflow-wrap:anywhere!important;`;
   }
 
@@ -5740,8 +5742,11 @@
       renderInlineSpawn(model,document.getElementById('blom-controls-row') || toolbar,unscanned);
       if(typeof renderInlineRescue==='function')renderInlineRescue(roots,model);
       for(const root of roots){
-        if([...root.querySelectorAll('[class*="phase___"] [class*="title___"]')].some(n=>/^(success|failed)$/i.test(n.textContent.trim())))continue;
         const crimeId=root.getAttribute('data-oc-id'),crime=model?.state.crimes.find(c=>String(c.id)===crimeId);
+        if([...root.querySelectorAll('[class*="phase___"] [class*="title___"]')].some(n=>/^(success|failed)$/i.test(n.textContent.trim()))){
+          renderInlineCompletion(root,null,crimeId);
+          continue;
+        }
         renderInlineCompletion(root,model,crimeId);
         const title=root.querySelector('[class*="panelTitle___"]')?.textContent.replace(/OC Level\s*\d+/ig,'').trim();
         const definition=plannerDefinition(crime?.name || title || '',defs);
@@ -9642,7 +9647,7 @@
       const id=String(member.id),observed=plannerObservation(id,slot.crime,slot.role,true),estimated=observed?null:plannerEstimatedRole(id,slot),match=plannerFit(id,slot,prefs);
       return {member_id:id,slot_key:slot.key,target:mainScriptTarget(slot.crime,slot.level,slot.weight,slot.roleCount,slot.role),level_floor:plannerLevelFloor(id,prefs),observed:observed?fit(observed):null,estimated:estimated?fit(estimated):null,eligible:!!match,owner:owners.get(slot.key) || null};
     }));
-    return {format:'black-ledger-planner-diagnostic-v1',manager_version:typeof GM_info!=='undefined'?String(GM_info.script?.version || '1.9.41'):'1.9.41',exported_at:new Date(now).toISOString(),
+    return {format:'black-ledger-planner-diagnostic-v1',manager_version:typeof GM_info!=='undefined'?String(GM_info.script?.version || '1.9.42'):'1.9.42',exported_at:new Date(now).toISOString(),
       snapshot:{...pick(state,['version','complete','shared','revision','scannedAt','scanStartedAt','factionId','viewerId']),
         members:(state.members || []).map(m=>({...pick(m,['id','name','is_in_oc','ocEligible']),status:pick(m.status,['state'])})),
         crimes:(state.crimes || []).map(crime=>({...pick(crime,['id','name','difficulty','status','isExpiring','ready_at','expired_at','pageScan','planningPhase','planningSecondsPerSlot','planningObservedAt']),slots:(crime.slots || []).map(slot=>({...pick(slot,['position','planningPercent','planningState']),position_info:pick(slot.position_info,['label']),user:slot.user===null?null:slot.user?pick(slot.user,['id','name']):undefined,item_requirement:pick(slot.item_requirement,['id'])}))})),
