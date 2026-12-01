@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.42
+// @version      1.9.43
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -2965,8 +2965,8 @@
     return plan.available.map(member=>{
       const id=String(member.id),fit=plan.now.get(id);
       if(fit){
-        const priority=fit.idleL8Fallback || fit.idleExistingFallback?4:(fit.assignmentPriority || 1);
-        return {member,priority,kind:'assigned',text:(priority===4?(fit.idleExistingFallback?'Last-resort existing OC placement':'Last-resort L8 placement'):priority===3?'Start an existing OC':priority===2?'Cover an existing stage within 48 hours':'Cover an urgent existing gap')+': '+fit.crime+' — '+prettyRole(fit.role)+'. Review and join the assigned role.'};
+        const priority=fit.idleL8Fallback || fit.idleExistingFallback || fit.idleCprShortfall?4:(fit.assignmentPriority || 1);
+        return {member,priority,kind:'assigned',text:(priority===4?(fit.idleCprShortfall?'Last-resort near-target OC placement':fit.idleExistingFallback?'Last-resort existing OC placement':'Last-resort L8 placement'):priority===3?'Start an existing OC':priority===2?'Cover an existing stage within 48 hours':'Cover an urgent existing gap')+': '+fit.crime+' — '+prettyRole(fit.role)+'. Review and join the assigned role.'};
       }
       if(plan.mailedHeld?.has(id))return {member,priority:5,kind:'manager-action',text:'Manager action required: review the outstanding invitation for this member before issuing a different assignment.'};
       if(member.status?.state && member.status.state!=='Okay')return {member,priority:5,kind:'manager-action',text:'Manager action required: member is currently '+member.status.state+'. Resolve availability and rescan before assigning a role.'};
@@ -3288,8 +3288,13 @@
     const target = mainScriptTarget(slot.crime, slot.level, slot.weight, slot.roleCount, slot.role);
     // L8 uses the strongest available role fit, allowing a small shortfall.
     // Targets and recorded observations remain unchanged; larger gaps fail.
-    const l8Shortfall=Number(slot.level)===8 && observation?Math.max(0,target-observation.cpr):0;
-    if (!observation || observation.cpr < target && (Number(slot.level)!==8 || l8Shortfall>3)) return null;
+    const shortfall=observation?Math.max(0,target-observation.cpr):0;
+    const l8Shortfall=Number(slot.level)===8?shortfall:0;
+    const idleCprShortfall=(prefs.idleCprFallback || honourSentInvitation) && Number(slot.level)<8 &&
+      slot.crimeId!=null && !slot.opening && !slot.openingUnsupported && Number.isFinite(slot.stallAt) &&
+      observation?.kind==='Observed' && !observation.stale && Number.isFinite(observation.seen) &&
+      shortfall<=2?shortfall:0;
+    if (!observation || shortfall && !(l8Shortfall>0 && l8Shortfall<=3) && !idleCprShortfall) return null;
     let levelRescue=false;
     if(!honourSentInvitation){
       const capability=plannerLevelFloor(id,prefs);
@@ -3298,7 +3303,7 @@
       // Urgency changes allocation order, never a member's minimum level.
       if(Number(slot.level)<minimum)return null;
     }
-    return { ...slot, ...observation, target, margin: observation.cpr - target, l8Shortfall, levelRescue, capabilityLevel: plannerLevelFloor(id,prefs).highest };
+    return { ...slot, ...observation, target, margin: observation.cpr - target, l8Shortfall, idleCprShortfall, levelRescue, capabilityLevel: plannerLevelFloor(id,prefs).highest };
   }
 
   function plannerCapability(id, defs, prefs) {
@@ -4201,12 +4206,12 @@
     return {held,level,count:supported.length,starterOnly:true};
   }
 
-  function plannerRebalanceIdleMembers(state,plan,prefs) {
+  function plannerRebalanceIdleMembers(state,plan,prefs,allowNearTarget=false) {
     const result={placements:new Map(),removedForecast:new Set()};
     if(!state.shared || !Number.isFinite(state.scannedAt) || Date.now()-state.scannedAt<0 || Date.now()-state.scannedAt>300000)return result;
     const current=new Map(plan.now),future=new Map(plan.next),held=plan.mailedHeld;
     const available=plan.available.filter(m=>m.ocEligible!==false && (!m.status?.state || m.status.state==='Okay') && !held.has(String(m.id)));
-    const idle=available.filter(m=>!current.has(String(m.id)) && !future.has(String(m.id)));
+    const idle=available.filter(m=>!current.has(String(m.id)) && !future.has(String(m.id)) && !plan.coverageReservations.has(String(m.id)));
     if(!idle.length)return result;
     const upcoming=plan.upcoming.filter(m=>!current.has(String(m.id)) && !future.has(String(m.id)) && !held.has(String(m.id)));
     const memberReadyHours=Object.fromEntries(upcoming.map(m=>[String(m.id),Math.max(0,(plan.active.soon.get(String(m.id)).readyAt-prefs.asOf)/3600000)]));
@@ -4228,11 +4233,13 @@
       function find(id){
         if(seenMembers.has(id))return null;seenMembers.add(id);
         const options=slots.filter(slot=>!fixed.has(slot.key) && !seenSlots.has(slot.key)).map(slot=>{
-          const owner=owners.get(slot.key),fit=plannerFit(id,slot,prefs);if(!fit)return null;
+          const owner=owners.get(slot.key);
+          const fit=plannerFit(id,slot,allowNearTarget && id===root?{...prefs,includeStale:false,idleCprFallback:true}:prefs);
+          if(!fit)return null;
           const stageAt=owner?.fit.joinByAt ?? plannerStagedDeadline(slot,counts.get(String(slot.crimeId))||0,prefs.asOf);
-          if(!Number.isFinite(stageAt))return null;
+          if(!Number.isFinite(stageAt) || stageAt>=slot.expiresAt)return null;
           return {owner,fit:{...fit,joinByAt:stageAt,conditionalPlanning:true,queueWaitHours:Math.max(0,(stageAt-prefs.asOf)/3600000),assignmentPriority:owner?.fit.assignmentPriority || 4,idleExistingFallback:stageAt>prefs.asOf+48*3600000,rebalancedExisting:true}};
-        }).filter(Boolean).sort((a,b)=>Number(!!a.owner)-Number(!!b.owner) || b.fit.level-a.fit.level || a.fit.joinByAt-b.fit.joinByAt || plannerOrder(a.fit,b.fit));
+        }).filter(Boolean).sort((a,b)=>a.fit.idleCprShortfall-b.fit.idleCprShortfall || Number(!!a.owner)-Number(!!b.owner) || b.fit.level-a.fit.level || a.fit.joinByAt-b.fit.joinByAt || plannerOrder(a.fit,b.fit));
         for(const option of options){
           const {owner,fit}=option;seenSlots.add(fit.key);
           if(!owner)return {moves:new Map([[id,fit]]),removed:null};
@@ -4504,7 +4511,12 @@
         }
       }
       for(const [id,fit] of stalledNext)next.set(id,fit);
-      if(stalledNext.size || secondL8.placements.size || [...now.values()].some(fit=>fit.l8PlacementPriority) || plan.idleL8Fallback.placements.size || plan.idleExistingFallback?.placements.size || plan.rebalanced?.placements.size){
+      const nearTarget=typeof plannerRebalanceIdleMembers==='function'?plannerRebalanceIdleMembers(state,plan,prefs,true):null;
+      if(nearTarget){
+        for(const id of nearTarget.removedForecast)next.delete(id);
+        for(const [id,fit] of nearTarget.placements)now.set(id,fit);
+      }
+      if(nearTarget?.placements.size || stalledNext.size || secondL8.placements.size || [...now.values()].some(fit=>fit.l8PlacementPriority) || plan.idleL8Fallback.placements.size || plan.idleExistingFallback?.placements.size || plan.rebalanced?.placements.size){
         const filled=new Set([...now.values(),...next.values()].map(fit=>fit.key));
         plan.deferred=deferred.filter(slot=>!filled.has(slot.key));
         plan.staffingRisks=staffingRisks.filter(slot=>!filled.has(slot.key));
@@ -5878,6 +5890,7 @@
         ${!fit.startable && fit.conditionalPlanning && Number.isFinite(fit.joinByAt)?`<div class="blom-placement-note">Next conveyor join; future-assignment members must finish their current OC first. Latest planned join: ${escapeHtml(new Date(fit.joinByAt).toLocaleString('en-GB',{timeZone:'Europe/London',hour12:false}))}. Depends on earlier planned joins happening; rescan after each join.</div>`:''}
         ${Number.isFinite(fit.queueWaitHours)?`<div class="blom-placement-note">Expected queue wait after becoming available: ${fit.queueWaitHours.toFixed(1)} hours. Stage timing is conditional on earlier joins.</div>`:''}
         ${fit.l8Shortfall?`<div class="blom-placement-note">L8 near-target allowance: ${formatCpr(fit.cpr)}% CPR / ${fit.target}% target · ${fit.l8Shortfall} point(s) below, within the 3-point allowance.</div>`:''}
+        ${fit.idleCprShortfall?`<div class="blom-placement-note">Last-resort CPR allowance · ${formatCpr(fit.cpr)}% observed · ${fit.idleCprShortfall} point(s) below the ${fit.target}% target.</div>`:''}
         ${fit.rebalancedExisting?`<div class="blom-placement-note">Unsent recommendations rebalanced to give a qualifying free member work. Sent invitations and actual occupants are preserved.</div>`:''}
         ${fit.idleExistingFallback?`<div class="blom-placement-note">Last-resort existing OC placement: no supported spendable new start is reserved for this member. Join this qualifying role now; the queue may exceed 48 hours. Estimated stage wait: ${Number.isFinite(fit.queueWaitHours)?fit.queueWaitHours.toFixed(1)+' hours':'unknown'}. Timing depends on earlier joins; rescan after joining.</div>`:''}
         ${fit.l8PlacementPriority?`<div class="blom-placement-note">Priority L8 placement: qualifying members are reserved before lower-level work and new starts. Estimated planning queue wait: ${Number.isFinite(fit.queueWaitHours)?fit.queueWaitHours.toFixed(1)+' hours':'check the OC timer'}.</div>`:''}
@@ -9640,14 +9653,14 @@
     // API keys, session data, message bodies or arbitrary snapshot properties.
     const pick=(value,keys)=>Object.fromEntries(keys.filter(key=>value?.[key]===null || ['string','number','boolean'].includes(typeof value?.[key])).map(key=>[key,typeof value[key]==='number' && !Number.isFinite(value[key])?String(value[key]):value[key]]));
     const slotKeys=['key','crimeId','crime','role','level','weight','roleCount','opening','startable','openingUnsupported','openingHoldReason','expiresAt','expiresKnown','stallAt','coverageSource','emptySlots','filledSlots','itemId'];
-    const fit=value=>({...pick(value,[...slotKeys,'cpr','target','kind','source','seen','stale','confidence','margin','joinByAt','planningStartAt','queueWaitHours','conditionalPlanning','capabilityLevel','assignmentPriority','trialPlacement','idleExistingFallback','idleL8Fallback','l8PlacementPriority','rebalancedExisting','l8Shortfall']),...(value?.estimatedFrom?{estimatedFrom:pick(value.estimatedFrom,['crime','role','level','cpr','method','peerCount','adjustment','allowance','planningMargin','validationMae','baselineMae','correlation','rangeLow','rangeHigh','anchorCount'])}:{})});
+    const fit=value=>({...pick(value,[...slotKeys,'cpr','target','kind','source','seen','stale','confidence','margin','joinByAt','planningStartAt','queueWaitHours','conditionalPlanning','capabilityLevel','assignmentPriority','trialPlacement','idleExistingFallback','idleL8Fallback','l8PlacementPriority','rebalancedExisting','l8Shortfall','idleCprShortfall']),...(value?.estimatedFrom?{estimatedFrom:pick(value.estimatedFrom,['crime','role','level','cpr','method','peerCount','adjustment','allowance','planningMargin','validationMae','baselineMae','correlation','rangeLow','rangeHigh','anchorCount'])}:{})});
     const assignments=map=>[...(map || new Map())].map(([id,value])=>({member_id:String(id),fit:fit(value)}));
     const owners=new Map([...plan.now,...plan.next].map(([id,value])=>[value.key,{member_id:String(id),future:plan.next.has(id),sent:plan.mailedHeld.has(String(id))}]));
     const eligibility=plan.available.flatMap(member=>(plan.active.open || []).map(slot=>{
       const id=String(member.id),observed=plannerObservation(id,slot.crime,slot.role,true),estimated=observed?null:plannerEstimatedRole(id,slot),match=plannerFit(id,slot,prefs);
       return {member_id:id,slot_key:slot.key,target:mainScriptTarget(slot.crime,slot.level,slot.weight,slot.roleCount,slot.role),level_floor:plannerLevelFloor(id,prefs),observed:observed?fit(observed):null,estimated:estimated?fit(estimated):null,eligible:!!match,owner:owners.get(slot.key) || null};
     }));
-    return {format:'black-ledger-planner-diagnostic-v1',manager_version:typeof GM_info!=='undefined'?String(GM_info.script?.version || '1.9.42'):'1.9.42',exported_at:new Date(now).toISOString(),
+    return {format:'black-ledger-planner-diagnostic-v1',manager_version:typeof GM_info!=='undefined'?String(GM_info.script?.version || '1.9.43'):'1.9.43',exported_at:new Date(now).toISOString(),
       snapshot:{...pick(state,['version','complete','shared','revision','scannedAt','scanStartedAt','factionId','viewerId']),
         members:(state.members || []).map(m=>({...pick(m,['id','name','is_in_oc','ocEligible']),status:pick(m.status,['state'])})),
         crimes:(state.crimes || []).map(crime=>({...pick(crime,['id','name','difficulty','status','isExpiring','ready_at','expired_at','pageScan','planningPhase','planningSecondsPerSlot','planningObservedAt']),slots:(crime.slots || []).map(slot=>({...pick(slot,['position','planningPercent','planningState']),position_info:pick(slot.position_info,['label']),user:slot.user===null?null:slot.user?pick(slot.user,['id','name']):undefined,item_requirement:pick(slot.item_requirement,['id'])}))})),
