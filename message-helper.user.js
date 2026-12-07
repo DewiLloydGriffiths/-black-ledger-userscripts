@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Message Helper
 // @namespace    https://www.torn.com/
-// @version      1.8.27
+// @version      1.8.28
 // @description  Prepare personal OC assignment messages from the Manager draft. Review and send each through Torn.
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
@@ -436,7 +436,7 @@
             var tiny = tinyFor(editor);
             if (tiny) { tiny.setContent(nodes.innerHTML); tiny.fire('change'); tiny.fire('input'); if (tiny.save) tiny.save(); }
             else {
-              editor.focus(); while (editor.firstChild) editor.removeChild(editor.firstChild);
+              while (editor.firstChild) editor.removeChild(editor.firstChild);
               while (nodes.firstChild) editor.appendChild(nodes.firstChild);
               editor.dispatchEvent(new Event('input',{bubbles:true})); editor.dispatchEvent(new Event('change',{bubbles:true}));
             }
@@ -619,29 +619,9 @@
           renderedSig='';render();
         }
         function mountToolbar(panel) {
-          var subject=subjectFind(),editor=editorFind(),surface=editor;
-          if(editor && editor.ownerDocument!==document)surface=editor.ownerDocument.defaultView.frameElement;
-          var anchor=subject;
-          while(anchor && surface && !anchor.contains(surface))anchor=anchor.parentElement;
-          if(anchor && anchor!==document.body && anchor!==document.documentElement && anchor.parentElement) {
-            panel.style.position='sticky';panel.style.top='8px';panel.style.bottom='auto';panel.style.right='auto';panel.style.width='100%';panel.style.maxWidth='none';panel.style.maxHeight='none';panel.style.overflow='visible';
-            if(panel.nextSibling!==anchor)anchor.before(panel);
-          } else {
-            // Place the post-send controls inside the Messages content column,
-            // below its title. Never insert into Torn's outer sidebar row.
-            var heading=Array.prototype.find.call(document.querySelectorAll('h1,h2,h3,h4,.content-title'),function(el){
-              return !el.closest('#'+panelId) && /^Messages$/i.test(String(el.textContent || '').trim());
-            });
-            var title=heading && (heading.closest('.content-title') || heading);
-            if(title && title.parentElement && title.parentElement!==document.body && title.parentElement!==document.documentElement) {
-              panel.style.position='relative';panel.style.top='auto';panel.style.bottom='auto';panel.style.right='auto';panel.style.width='100%';panel.style.maxWidth='none';panel.style.maxHeight='none';panel.style.overflow='visible';
-              if(title.nextSibling!==panel)title.after(panel);
-            } else {
-              // During route loading, keep the temporary fallback below the mail controls.
-              panel.style.position='fixed';panel.style.top='auto';panel.style.bottom='80px';panel.style.right='16px';panel.style.width='calc(100% - 32px)';panel.style.maxWidth='650px';panel.style.maxHeight='45vh';panel.style.overflow='auto';
-              if(panel.parentElement!==document.body)document.body.prepend(panel);
-            }
-          }
+          // Torn replaces and scrolls its own mail views during Send and Next.
+          // Keep the helper outside those views and out of their document flow.
+          if(panel.parentElement!==document.body)document.body.appendChild(panel);
         }
         function patchMessageToolbar(old,panel) {
           var children=Array.from(panel.childNodes);
@@ -677,14 +657,14 @@
           sig+='|'+(conversation?.fingerprint || '');
           var duplicateBlocked=!!conversation && conversationReview!==conversation.fingerprint;
           var old=document.getElementById(panelId);
-          if(old && sig===renderedSig){mountToolbar(old);return;}
+          if(old && sig===renderedSig)return;
           renderedSig=sig;
           var panel=element('div');panel.id=panelId;
-          panel.style.cssText='position:sticky;top:8px;z-index:10000;box-sizing:border-box;width:100%;background:#142027;color:#fff;border:1px solid #62c7ff;border-radius:7px;padding:12px;margin:10px 0;font:13px sans-serif';
-          var bar=element('div');bar.style.cssText='display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap';
+          panel.style.cssText='position:fixed;bottom:80px;right:16px;z-index:10000;box-sizing:border-box;width:calc(100% - 32px);max-width:650px;height:240px;max-height:45vh;overflow:auto;overflow-anchor:none;scrollbar-gutter:stable;background:#142027;color:#fff;border:1px solid #62c7ff;border-radius:7px;padding:12px;font:13px sans-serif';
+          var bar=element('div');bar.style.cssText='display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);height:32px;align-items:center;gap:8px';
           bar.appendChild(element('strong','OC private messages'));
-          bar.appendChild(element('span',q?counts(q):'No active queue'));panel.appendChild(bar);
-          var recipient=element('div',item?item.name+(item.updated?' · updated assignment':''):'');recipient.hidden=!item;recipient.style.cssText='color:#72caff;-webkit-text-fill-color:#72caff;margin:6px 0;font-weight:bold';panel.appendChild(recipient);
+          var totals=element('span',q?counts(q):'No active queue');totals.style.cssText='text-align:right';bar.appendChild(totals);panel.appendChild(bar);
+          var recipient=element('div',item?item.name+(item.updated?' · updated assignment':''):'');recipient.hidden=!item;recipient.style.cssText='color:#72caff;-webkit-text-fill-color:#72caff;margin:6px 0;font-weight:bold;white-space:nowrap;overflow:hidden;text-overflow:ellipsis';panel.appendChild(recipient);
           var toolbarStyle=element('style',`
             #black-ledger-oc-message-panel .bl-pm-actions{display:grid!important;grid-template-columns:repeat(4,minmax(0,1fr))!important;gap:6px!important;margin:0!important}
             #black-ledger-oc-message-panel .bl-pm-tools{grid-template-columns:repeat(3,minmax(0,1fr))!important;margin-top:6px!important}
@@ -711,10 +691,8 @@
           var sync=historySyncStatus(),syncLabel=element('div',sync?sync.message:'Sent history needs sync.');syncLabel.style.cssText='margin-top:8px;color:#a9c9da';panel.appendChild(syncLabel);
           control('Sync',async function(){await refreshMessageHistory();renderedSig='';render();},!sending).title='Sync Manager and messages across your devices';
           if(conversation){var review=control('Reviewed—allow resend',reviewConversationSend,ready && !sending && !newer && duplicateBlocked);review.style.gridColumn='1 / -1';}
-          // Keep the in-flow shell attached: removing it first can clamp PDA's
-          // scroll position while the user is reading Previous Conversation.
-          if(old){patchMessageToolbar(old,panel);panel=old;}
-          mountToolbar(panel);
+          if(old)patchMessageToolbar(old,panel);
+          else mountToolbar(panel);
           setStatus((duplicateBlocked?conversation.message+' Use Already sent—record and skip after checking it.':null) || (ready && !sending && cooldown?'Wait '+cooldown+' seconds before sending. Your message is ready.':sendError) || (newer?'New assignments available. Refresh the queue.':sending?(toolbarActionBusy?'Working… please wait.':'Sending · waiting for Torn confirmation…'):item && item.status==='sent'?'Message sent. Select Next for the next recipient.':ready?(filledId===item.id?'Review the message, then select Send.':'Select Fill message to prepare this recipient\u2019s assignment.'):'Select Next to open the next recipient.'));
         }
         function isOcContext() {
