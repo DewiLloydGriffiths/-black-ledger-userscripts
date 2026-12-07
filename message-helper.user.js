@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Message Helper
 // @namespace    https://www.torn.com/
-// @version      1.8.28
+// @version      1.8.29
 // @description  Prepare personal OC assignment messages from the Manager draft. Review and send each through Torn.
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
@@ -660,7 +660,7 @@
           if(old && sig===renderedSig)return;
           renderedSig=sig;
           var panel=element('div');panel.id=panelId;
-          panel.style.cssText='position:fixed;bottom:80px;right:16px;z-index:10000;box-sizing:border-box;width:calc(100% - 32px);max-width:650px;height:240px;max-height:45vh;overflow:auto;overflow-anchor:none;scrollbar-gutter:stable;background:#142027;color:#fff;border:1px solid #62c7ff;border-radius:7px;padding:12px;font:13px sans-serif';
+          panel.style.cssText='position:fixed;top:clamp(56px, 14vh, 112px);right:16px;z-index:10000;box-sizing:border-box;width:calc(100% - 32px);max-width:650px;height:240px;max-height:45vh;overflow:auto;overflow-anchor:none;scrollbar-gutter:stable;background:#142027;color:#fff;border:1px solid #62c7ff;border-radius:7px;padding:12px;font:13px sans-serif';
           var bar=element('div');bar.style.cssText='display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);height:32px;align-items:center;gap:8px';
           bar.appendChild(element('strong','OC private messages'));
           var totals=element('span',q?counts(q):'No active queue');totals.style.cssText='text-align:right';bar.appendChild(totals);panel.appendChild(bar);
