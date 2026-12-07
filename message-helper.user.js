@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Message Helper
 // @namespace    https://www.torn.com/
-// @version      1.8.30
+// @version      1.8.31
 // @description  Prepare personal OC assignment messages from the Manager draft. Review and send each through Torn.
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
@@ -141,6 +141,11 @@
     }
   }
 
+  function pmLaunchStamp() {
+    var match = String(location.hash || '').match(/&blpm=(\d+)(?:&|$)/);
+    return match ? Number(match[1]) : null;
+  }
+
   // Quiet during normal startup; keep actionable failures visible.
   function startupStatus(text) {
     if(!document.body || !['/factions.php','/organizedcrimes.php','/messages.php'].includes(location.pathname))return;
@@ -162,7 +167,7 @@
         var filledId = null;
         var sendError = '';
         var sendTimeout = 45000;
-        var closed = false, lastUrl = '', renderedSig = '', preparationError = '', preparationBusy = false, preparationStage = '', toolbarActionBusy = false;
+        var pmRecipient = null, pmInbox = false, lastUrl = '', renderedSig = '', preparationError = '', preparationBusy = false, preparationStage = '', toolbarActionBusy = false;
         var buttonCss = 'background:#245679;color:#fff;-webkit-text-fill-color:#fff;border:1px solid #72caff;border-radius:6px;padding:8px 12px;margin:0;min-height:44px;font:bold 13px sans-serif';
         function read(key) { var raw = blStorageGet(key); return raw ? blFilterStore(key,JSON.parse(raw)) : null; }
         function write(q) { blStorageSet(queueKey, JSON.stringify(blForWrite(queueKey,q))); document.dispatchEvent(new Event('black-ledger-workspace-dirty')); }
@@ -356,7 +361,7 @@
         function openItem(q, item) {
           checkDraft(q);
           q.activeId = item.id; q.openedAt = Date.now(); q.workflowActive = true; write(q);
-          location.href = 'https://' + location.hostname + '/messages.php#/p=compose&XID=' + item.id;
+          location.href = 'https://' + location.hostname + '/messages.php#/p=compose&XID=' + item.id + '&blpm=' + q.openedAt;
         }
         function openNext(q) {
           checkDraft(q);
@@ -445,7 +450,7 @@
           filledId=item.id;
           sendError = ''; renderedSig = ''; render();
         }
-        function signature(q,d) { return JSON.stringify([location.href,q,d && d.createdAt,closed]); }
+        function signature(q,d) { return JSON.stringify([location.href,q,d && d.createdAt]); }
         function markAndNext(expectedId) {
           var latest = getQueue(), current = currentItem(latest);
           if (!current || current.status !== 'pending' || current.id !== expectedId || (onCompose() && composeId() !== current.id)) throw new Error('Selected member changed or queue expired.');
@@ -645,7 +650,13 @@
         }
 
         function render() {
-          var q=getQueue(),d=getDraft(),item=currentItem(q);
+          var q=getQueue(),old=document.getElementById(panelId);
+          if(!onPmWorkflow(q)){
+            if(old)old.remove();
+            renderedSig='';
+            return;
+          }
+          var d=getDraft(),item=currentItem(q);
           var ready=!!(item && item.status==='pending' && onCompose() && composeId()===item.id);
           var sending=!!(q && q.sendAttempt) || toolbarActionBusy,newer=q && newerDraft(q,d);
           var cooldown=Math.max(0,Math.ceil((Number(q && q.cooldownUntil || 0)-Date.now())/1000));
@@ -656,7 +667,6 @@
           var conversation=typeof conversationWarning==='function'?conversationWarning(item):null;
           sig+='|'+(conversation?.fingerprint || '');
           var duplicateBlocked=!!conversation && conversationReview!==conversation.fingerprint;
-          var old=document.getElementById(panelId);
           if(old && sig===renderedSig)return;
           renderedSig=sig;
           var panel=element('div');panel.id=panelId;
@@ -781,12 +791,26 @@
           if (compose) compose.style.display = q && !newerDraft(q,d) && q.items.some(function (i) { return i.status === 'pending'; }) ? '' : 'none';
         }
         function onPmWorkflow(q) {
-          var roster=blRoster();
-          if (!roster || !q || q.viewerId!==roster.viewerId || q.factionId!==roster.factionId || location.pathname !== '/messages.php' || !(q.workflowActive || q.activeId)) return false;
-          var item = currentItem(q);
-          if (!item || !['pending','sent'].includes(item.status)) return false;
-          if (onCompose()) return composeId() === item.id;
-          return /^#\/?p=inbox(?:[&/]|$)/i.test(location.hash || '') || !location.hash;
+          var roster=blRoster(),item=currentItem(q);
+          if (roster && q && q.viewerId===roster.viewerId && q.factionId===roster.factionId && location.pathname==='/messages.php') {
+            var hasPending=q.items.some(function(i){return i.status==='pending';});
+            if (onCompose()) {
+              var recipient=composeId(),stamp=pmLaunchStamp();
+              // The Manager identifies its compose launch across the page navigation.
+              if (item && recipient===item.id && stamp && stamp===q.openedAt) {
+                pmRecipient=recipient;
+                pmInbox=false;
+              }
+              if (hasPending && recipient && recipient===pmRecipient && !pmInbox && (!item || item.id===recipient)) return true;
+            } else if (pmRecipient && (/^#\/?p=inbox(?:[&/]|$)/i.test(location.hash || '') || !location.hash)) {
+              if (item && item.id===pmRecipient && (q.sendAttempt || item.status==='sent')) pmInbox=true;
+              if (pmInbox && (q.sendAttempt || hasPending)) return true;
+            }
+          }
+          pmRecipient=null;
+          pmInbox=false;
+          filledId=null;
+          return false;
         }
         function guardFilledMessage(event) {
           if(!filledId || !onCompose() || composeId()!==filledId)return;
@@ -819,17 +843,17 @@
           try {
             var launcher = document.getElementById(launcherId); if (launcher) launcher.remove();
             mountManagerControl();
-            if (lastUrl !== location.href) { lastUrl = location.href; closed = false; renderedSig = ''; }
+            if (lastUrl !== location.href) { lastUrl = location.href; renderedSig = ''; }
             confirmSend();
-            if (onPmWorkflow(getQueue())) render();
-            else { var panel = document.getElementById(panelId); if (panel) panel.remove(); renderedSig = ''; }
+            render();
           } catch (error) {
-            startupStatus(error.message || String(error));
+            if(location.pathname!=='/messages.php' || pmRecipient || pmLaunchStamp())startupStatus(error.message || String(error));
             var status = document.getElementById('black-ledger-oc-manager-pm-status');
             if (status) status.textContent = error.message || String(error);
             else if (location.pathname === '/messages.php' && read(queueKey) && read(queueKey).activeId) report(error);
           }
         }
+        window.addEventListener('hashchange',tick);
         try{importSentQueue();}catch(_){}
         document.addEventListener('black-ledger-workspace-updated',function(){renderedSig='';render();});
         document.addEventListener('black-ledger-inline-invitation',async function () {
@@ -847,7 +871,7 @@
       })();
 
     } catch (error) {
-      if (location.pathname !== '/factions.php' && location.pathname !== '/organizedcrimes.php' && location.pathname !== '/messages.php') return;
+      if (location.pathname !== '/factions.php' && location.pathname !== '/organizedcrimes.php' && !(location.pathname === '/messages.php' && pmLaunchStamp())) return;
       var marker = document.createElement('div'); marker.id = 'black-ledger-pm-startup';
       marker.style.cssText = 'position:fixed;left:8px;right:8px;bottom:85px;z-index:2147483647;background:#542a20;color:white;border:1px solid #ffb875;padding:8px;font:12px sans-serif';
       marker.textContent = 'OC PM v1.8: ' + (error.message || String(error)); document.body.appendChild(marker);

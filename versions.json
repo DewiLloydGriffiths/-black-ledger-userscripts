@@ -1,5 +1,5 @@
 {
-  "source_commit": "082a8fbb53679fbbfb3da7146e7024a550f94229",
+  "source_commit": "a788d594447d4aec9e3a9a7b7aaa07fc896c3562",
   "scripts": [
     {
       "file": "manager.user.js",
@@ -16,8 +16,8 @@
     {
       "file": "message-helper.user.js",
       "greasyfork_id": "599035",
-      "version": "1.8.30",
-      "sha256": "ce0188bd1bd5f682b7cc0ab079ad601a485410ade886bcdb15cd1a28ff4dde45"
+      "version": "1.8.31",
+      "sha256": "afafea652b77873e8b052bc1e71cb9b8ea312a8731e31dec57ed93c5fbdb0ecc"
     }
   ]
 }
