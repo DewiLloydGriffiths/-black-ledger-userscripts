@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Message Helper
 // @namespace    https://www.torn.com/
-// @version      1.8.26
+// @version      1.8.27
 // @description  Prepare personal OC assignment messages from the Manager draft. Review and send each through Torn.
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
@@ -38,24 +38,30 @@
       try { if(sessionStorage.getItem('bl-mail-fallback:'+key)!==null) { sessionStorage.setItem('bl-mail-fallback:'+key,value);return; } } catch (_) {}
     }
     const quota = error => error && (error.name === 'QuotaExceededError' || error.name === 'NS_ERROR_DOM_QUOTA_REACHED' || error.code === 22 || error.code === 1014);
-    try { localStorage.setItem(key, value); return; }
+    const saveLocal = () => {
+      localStorage.setItem(key, value);
+      if (blSessionKey(key))try{sessionStorage.removeItem('bl-mail-fallback:'+key);}catch(_){}
+    };
+    try { saveLocal(); return; }
     catch (error) { if (!quota(error)) throw error; }
     const caches = [];
     for (let i=0; i<localStorage.length; i++) {
       const candidate=localStorage.key(i);
-      if (candidate !== key && (/^black-ledger-planner-snapshot-v1:[1-9]\d*$/.test(candidate) || candidate === 'oc_smart_targets_weights_cache_v2'))
+      if (candidate !== key && (/^black-ledger-planner-snapshot-v1:[1-9]\d*$/.test(candidate) || candidate === 'oc_smart_targets_weights_cache_v2' || /^black-ledger-planning-items-v1:[1-9]\d*:[1-9]\d*$/.test(candidate)))
         caches.push(candidate);
     }
     caches.sort((a,b)=>(localStorage.getItem(b) || '').length-(localStorage.getItem(a) || '').length);
     for (const cache of caches) {
       localStorage.removeItem(cache);
-      try { localStorage.setItem(key,value); return; }
+      try { saveLocal(); return; }
       catch (error) { if (!quota(error)) throw error; }
     }
     if(blSessionKey(key)) {
       try { sessionStorage.setItem('bl-mail-fallback:'+key,value);return; } catch (_) {}
     }
-    throw new Error('Device storage is full. OC data and message history have been preserved. Free browser storage, then prepare private messages again.');
+    const record = key==='black-ledger-oc-pm-queue-v1' ? 'the private-message queue' :
+      key.endsWith(':request') ? 'the message sync request' : 'sent message history';
+    throw new Error('Torn browser storage is full. Could not save '+record+'. Existing OC data and sent history were kept.');
   }
 
   function blViewer() {

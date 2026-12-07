@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.43
+// @version      1.9.44
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -97,18 +97,22 @@
       try { if(sessionStorage.getItem('bl-mail-fallback:'+key)!==null) { sessionStorage.setItem('bl-mail-fallback:'+key,value);return; } } catch (_) {}
     }
     const quota = error => error && (error.name === 'QuotaExceededError' || error.name === 'NS_ERROR_DOM_QUOTA_REACHED' || error.code === 22 || error.code === 1014);
-    try { localStorage.setItem(key, value); return; }
+    const saveLocal = () => {
+      localStorage.setItem(key, value);
+      if (blSessionKey(key))try{sessionStorage.removeItem('bl-mail-fallback:'+key);}catch(_){}
+    };
+    try { saveLocal(); return; }
     catch (error) { if (!quota(error)) throw error; }
     const caches = [];
     for (let i=0; i<localStorage.length; i++) {
       const candidate=localStorage.key(i);
-      if (candidate !== key && (/^black-ledger-planner-snapshot-v1:[1-9]\d*$/.test(candidate) || candidate === 'oc_smart_targets_weights_cache_v2'))
+      if (candidate !== key && (/^black-ledger-planner-snapshot-v1:[1-9]\d*$/.test(candidate) || candidate === 'oc_smart_targets_weights_cache_v2' || /^black-ledger-planning-items-v1:[1-9]\d*:[1-9]\d*$/.test(candidate)))
         caches.push(candidate);
     }
     caches.sort((a,b)=>(localStorage.getItem(b) || '').length-(localStorage.getItem(a) || '').length);
     for (const cache of caches) {
       localStorage.removeItem(cache);
-      try { localStorage.setItem(key,value); return; }
+      try { saveLocal(); return; }
       catch (error) { if (!quota(error)) throw error; }
     }
     if(blSessionKey(key)) {
@@ -118,7 +122,7 @@
       try { savePrivate();return; } catch (_) {}
     }
     const record=key.startsWith('black-ledger-workspace-sync-v1:')?'workspace sync state':key.startsWith('black-ledger-planning-items-v1:')?'planning item cache':key.startsWith('black-ledger-scope-bank-v1:')?'Scope balance':key==='black-ledger-oc-planner-options-v1'?'planner settings':key.startsWith('black-ledger-spawn-review-v1:')?'spawn review':key==='black-ledger-verified-roster-v1'?'membership verification':/^black-ledger-oc-pm-shared-v1:[1-9]\d*:[1-9]\d*$/.test(key)?'sent message history':key==='black-ledger-oc-newsletter-draft-v1'?'message draft':key==='black-ledger-oc-pm-queue-v1'?'message queue':'required local data';
-    throw new Error('Device storage is full while saving '+record+'. OC data and message history have been preserved. This operation could not finish.');
+    throw new Error('Torn browser storage is full. Could not save '+record+'. Existing OC data and sent history were kept.');
   }
 
   function blCleanupOldLocalData(now = Date.now()) {
@@ -416,7 +420,7 @@
             }
             after=result.next;
           }while(after);
-          const latest=load(s);
+          const latest=load(s), before=JSON.stringify(latest);
           for(const [id,row]of Object.entries(downloaded)) {
             const old=latest.members[id];
             if (row.retired === true) {
@@ -434,9 +438,12 @@
               latest.members[id]={key:row.assignment_key,sentAt:row.sent_at,eventId:row.event_id};
           }
           const complete=Object.keys(latest.pending).length===0;
-          if(complete)latest.lastSyncedAt=Date.now();
-          blStorageSet(key(s),JSON.stringify(latest));
-          if(complete){status(true,'Manager, invitations and messages synced across your devices.',latest.lastSyncedAt);return;}
+          const syncedAt=Date.now();
+          if(JSON.stringify(latest)!==before){
+            if(complete)latest.lastSyncedAt=syncedAt;
+            blStorageSet(key(s),JSON.stringify(latest));
+          }
+          if(complete){status(true,'Manager, invitations and messages synced across your devices.',syncedAt);return;}
         }
         throw new Error('New sent assignments are awaiting upload. Retry sync.');
       }catch(error){status(false,String(error.message || 'Message sync failed. Local receipts retained.'));}
