@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Message Helper
 // @namespace    https://www.torn.com/
-// @version      1.8.32
+// @version      1.8.33
 // @description  Prepare personal OC assignment messages from the Manager draft. Review and send each through Torn.
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
@@ -25,7 +25,25 @@
     if (blSessionKey(key)) {
       try { const value=sessionStorage.getItem('bl-mail-fallback:'+key); if(value!==null)return value; } catch (_) {}
     }
-    return localStorage.getItem(key);
+    const raw = localStorage.getItem(key);
+    if (raw?.startsWith('{"blReceipts":2,') && /^black-ledger-oc-pm-shared-v1:[1-9]\d*:[1-9]\d*$/.test(key))
+      return blExpandHistory(raw);
+    return raw;
+  }
+
+  // Shared with the other mail script. Older readers reject this envelope
+  // because it has no top-level version, rather than treating it as empty.
+  function blExpandHistory(raw) {
+    const {meta, rows, pending} = JSON.parse(raw);
+    const members = {};
+    for (const [id, key, sentAt, eventId, queued] of rows) {
+      if (!/^[1-9]\d*$/.test(id) || members[id] || typeof key !== 'string' ||
+          !Number.isSafeInteger(sentAt) || typeof eventId !== 'string')
+        throw new Error('Message history is unreadable.');
+      members[id] = {key, sentAt, eventId};
+      if (queued) pending[id] = {recipient_id:id, assignment_key:key, sent_at:sentAt, event_id:eventId};
+    }
+    return JSON.stringify({...meta, members, pending});
   }
   function blStorageRemove(key) {
     if(blSessionKey(key))try{sessionStorage.removeItem('bl-mail-fallback:'+key);}catch(_){}
@@ -86,6 +104,35 @@
     };
     try { saveLocal(); return; }
     catch (error) { if (!quota(error)) throw error; }
+    // On quota pressure, store identical pending receipts only once. Verify
+    // the complete round trip before atomically replacing the previous value.
+    const historyKey = /^black-ledger-oc-pm-shared-v1:[1-9]\d*:[1-9]\d*$/.test(key);
+    if (historyKey) {
+      let packed;
+      try {
+        const {members, pending, ...meta} = JSON.parse(value);
+        if (meta.version === 1 && members && pending) {
+          const original = JSON.stringify({...meta, members, pending});
+          const rows = Object.entries(members).map(([id, row]) => {
+            const {key, sentAt, eventId} = row;
+            const tuple = [id, key, sentAt, eventId];
+            const receipt = {recipient_id:id, assignment_key:key, sent_at:sentAt, event_id:eventId};
+            if (JSON.stringify(pending[id]) === JSON.stringify(receipt)) {
+              tuple.push(1);
+              delete pending[id];
+            }
+            return tuple;
+          });
+          const candidate = JSON.stringify({blReceipts:2, meta, rows, pending});
+          if (candidate.length < value.length && blExpandHistory(candidate) === original) packed = candidate;
+        }
+      } catch (_) {} // Unknown formats use the existing recovery path.
+      if (packed) {
+        try { localStorage.setItem(key, packed); return; }
+        catch (error) { if (!quota(error)) throw error; }
+        value = packed;
+      }
+    }
     if (blReclaimMessageStorage(key)) {
       try { saveLocal(); return; }
       catch (error) { if (!quota(error)) throw error; }

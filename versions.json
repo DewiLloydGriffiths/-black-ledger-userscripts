@@ -1,11 +1,11 @@
 {
-  "source_commit": "2ac29b585d61f01ea15be557486494b953b52636",
+  "source_commit": "6d6f7a2a6e8ba0f76ff82abe685680b7e11c262c",
   "scripts": [
     {
       "file": "manager.user.js",
       "greasyfork_id": "598010",
-      "version": "1.9.45",
-      "sha256": "a1e1ddf23b4377505fcf69ba2cda2a516d2566a26e84762c07c49ba8413c60f9"
+      "version": "1.9.46",
+      "sha256": "3c6e5e94eb0b74743ad694a0009dbffa7c5f737922e72fdcaa8bf61123238c4f"
     },
     {
       "file": "smart.user.js",
@@ -16,8 +16,8 @@
     {
       "file": "message-helper.user.js",
       "greasyfork_id": "599035",
-      "version": "1.8.32",
-      "sha256": "b450af054219b474d477acf4fb0c9308575eb83aaf88757cbef22eb4fc6a6a63"
+      "version": "1.8.33",
+      "sha256": "53f02787d3f754af5f6dbbfae72a57c97edd0e487d88f7eb3f10d0bb159b07af"
     }
   ]
 }
