@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.47
+// @version      1.9.48
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -25,8 +25,40 @@
 // @updateURL https://update.greasyfork.org/scripts/598010/Black%20Ledger%20OC%20Manager.meta.js
 // ==/UserScript==
 
-(function () {
+(async function () {
   "use strict";
+  // PDA's GM shim writes to localStorage. Hydrate native mail before any
+  // planner or sync reads, then serialize and verify writes before cleanup.
+  const blPda = typeof PDA_storage !== 'undefined' ? PDA_storage : window.PDA_storage;
+  const blMailCache = new Map();
+  let blMailFailure=null, blMailWrites=Promise.resolve();
+  if (blPda) {
+    try {
+      const all=await blPda.loadAll();
+      for (const [slot,raw] of Object.entries(all))
+        if (slot.startsWith('bl-native-mail-v1:')) blMailCache.set(slot,raw);
+    } catch (_) { blMailFailure=new Error('Cannot read PDA mail storage. Reload before using OC messages.'); }
+  }
+  function blPdaWrite(slot,next,cleanup) {
+    blMailCache.set(slot,next);
+    blMailWrites=blMailWrites.then(async()=>{
+      if (blMailFailure) return;
+      await blPda.set(slot,next);
+      if (await blPda.get(slot,null)!==next) throw new Error('PDA write verification failed.');
+      cleanup();
+    }).catch(()=>{
+      blMailFailure=new Error('Could not verify PDA mail storage. Check the Manager native limit and reload before continuing.');
+    });
+  }
+  function blInstallFlush() {
+    document.addEventListener('bl-mail-flush-v1',async event=>{
+      const id=event.detail;
+      if (!/^[a-f0-9-]{36}$/.test(id)) return;
+      await blMailWrites;
+      document.dispatchEvent(new CustomEvent('bl-mail-flushed-'+id,{detail:blMailFailure?.message || 'ok'}));
+    });
+  }
+
   // Set up the launcher before any optional service or storage code executes.
   const MANAGER_DIAGNOSTIC = false;
   const managerDiagnostic = { stage: "A: script entered", errors: [] };
@@ -51,12 +83,16 @@
   // in PDA. Only Helper's mail operations cross the document boundary.
   function blNativeMail(key, op, value) {
     const slot='bl-native-mail-v1:'+key;
-    const stored=GM_getValue(slot,null);
+    const pda=typeof blPda!=='undefined' && blPda;
+    if (pda && blMailFailure) throw blMailFailure;
+    const stored=pda ? blMailCache.get(slot) : GM_getValue(slot,null);
     if (stored != null && typeof stored !== 'string') throw new Error('Cannot read native mail storage.');
     if (op==='get' && stored != null) return stored || null;
     let legacy=null;
     if (op==='get') {
-      if (blSessionKey(key)) {
+      if (pda && typeof GM_getValue==='function') legacy=GM_getValue(slot,null);
+      if (legacy==='' && pda) { blPdaWrite(slot,'',()=>{}); return null; }
+      if (legacy===null && blSessionKey(key)) {
         try { legacy=sessionStorage.getItem('bl-mail-fallback:'+key); } catch (_) {}
       }
       if (legacy===null) legacy=localStorage.getItem(key);
@@ -68,6 +104,13 @@
     }
     // A tombstone prevents an old fallback in a second tab from reappearing.
     const next=op==='remove'?'':value;
+    if (pda) {
+      blPdaWrite(slot,next,()=>{
+        try { localStorage.removeItem(slot); localStorage.removeItem(key); } catch (_) {}
+        if (blSessionKey(key)) try { sessionStorage.removeItem('bl-mail-fallback:'+key); } catch (_) {}
+      });
+      return next || null;
+    }
     try {
       GM_setValue(slot,next);
       if (GM_getValue(slot,null)!==next) throw new Error();
@@ -79,7 +122,8 @@
     return next || null;
   }
   function blUseNativeMail(key) {
-    return blMailKey(key) && typeof GM_getValue==='function' && typeof GM_setValue==='function';
+    return blMailKey(key) && ((typeof blPda!=='undefined' && blPda) ||
+      (typeof GM_getValue==='function' && typeof GM_setValue==='function'));
   }
 
   function installMailStorage() {
@@ -1016,6 +1060,7 @@
     try {const result=await sharedPlannerRequest();if(sharedPlannerBusy || plannerBusy)return;if(result.snapshot && Date.now()-result.snapshot.snapshot.scannedAt<5*60000 && (!plannerState?.shared || Number(result.snapshot.revision)>plannerState.revision)){acceptSharedPlanner(result.snapshot);renderPlannerIfOpen();}}catch(_){}finally{sharedPlannerPullBusy=false;}
   }
 
+  blInstallFlush();
   installMailStorage();
   installMessageHistorySync();
   installMessageSendClaims();

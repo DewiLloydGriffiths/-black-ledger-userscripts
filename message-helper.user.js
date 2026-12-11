@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Message Helper
 // @namespace    https://www.torn.com/
-// @version      1.8.34
+// @version      1.8.35
 // @description  Prepare personal OC assignment messages from the Manager draft. Review and send each through Torn.
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
@@ -15,6 +15,64 @@
 // ==/UserScript==
 (function () {
   'use strict';
+  const blPda = typeof PDA_storage !== 'undefined' ? PDA_storage : window.PDA_storage;
+  let blSaving=false;
+  function blFlushMail() {
+    return new Promise((resolve,reject)=>{
+      const id=crypto.randomUUID(),channel='bl-mail-flushed-'+id;
+      const done=event=>{
+        clearTimeout(timer);
+        document.removeEventListener(channel,done);
+        if (event?.detail==='ok') resolve();
+        else reject(new Error(event?.detail || 'Manager did not confirm native storage. Enable Manager 1.9.48 and reload.'));
+      };
+      const timer=setTimeout(()=>done(null),15000);
+      document.addEventListener(channel,done);
+      document.dispatchEvent(new CustomEvent('bl-mail-flush-v1',{detail:id}));
+    });
+  }
+  const blChecked=new Set();
+  async function blSavePda(key,readHistory,receipt) {
+    if (blSaving) throw new Error('Waiting for native receipt storage.');
+    blSaving=true;
+    const slot='bl-unconfirmed-storage-v1:'+key;
+    try {
+      let pending=await blPda.get(slot,null);
+      if (!pending && typeof GM_getValue==='function') pending=GM_getValue(slot,null);
+      if (pending) {
+        const previous=JSON.parse(pending);
+        await reconcile(previous);
+        if (receipt && previous.recipient_id===receipt.recipient_id && previous.assignment_key===receipt.assignment_key) receipt=null;
+      }
+      if (receipt) {
+        const raw=JSON.stringify(receipt);
+        await blPda.set(slot,raw);
+        if (await blPda.get(slot,null)!==raw) throw new Error('PDA did not verify the receipt backup.');
+        await reconcile(receipt);
+      }
+      blChecked.add(key);
+    } catch (error) {
+      blChecked.delete(key);
+      throw error;
+    } finally { blSaving=false; }
+
+    async function reconcile(row) {
+      const h=readHistory();
+      if (key!=='black-ledger-oc-pm-shared-v1:'+h.viewerId+':'+h.factionId) throw new Error('Mail account changed.');
+      const id=row.recipient_id,old=h.members[id];
+      if (!old || old.sentAt<row.sent_at) {
+        h.members[id]={key:row.assignment_key,sentAt:row.sent_at,eventId:row.event_id};
+        h.pending[id]=row;
+        blStorageSet(key,JSON.stringify(h));
+      } else if (old.sentAt===row.sent_at && old.eventId!==row.event_id) {
+        throw new Error('Conflicting sent assignments. Check Torn before continuing.');
+      }
+      await blFlushMail();
+      await blPda.delete(slot);
+      try { localStorage.removeItem(slot); } catch (_) {}
+    }
+  }
+
   // Shared, device-local membership contract. Never infer departures from OC slots.
   // Recover space from expired drafts, finished messages and replaceable caches.
   // Only these records belong to the shared mail workflow.
@@ -49,6 +107,7 @@
     if (GM_getValue(slot,null)!==raw) throw new Error('Helper could not verify its native receipt backup. Check PDA storage.');
   }
   function blRecoverReceipt(key,h) {
+    if (typeof blPda!=='undefined' && blPda) return;
     const receipt=blReceiptBackup(key);
     if (!receipt) return;
     const id=receipt.recipient_id, old=h.members[id];
@@ -424,6 +483,7 @@
           if(!key)throw new Error('Cannot save assignment history for '+item.name);
           const storageKey=sharedHistoryKey(),id=String(item.id),eventId=crypto.randomUUID();
           const receipt={recipient_id:id,assignment_key:key,sent_at:at,event_id:eventId};
+          if (typeof blPda!=='undefined' && blPda) return blSavePda(storageKey,historyRead,receipt);
           if (typeof blReceiptBackup==='function' && typeof GM_getValue==='function' && typeof GM_setValue==='function') {
             // Journal before even reading Manager. If its script is interrupted
             // after Torn confirms, the same event ID is retried on next load.
@@ -558,7 +618,9 @@
         function openItem(q, item) {
           checkDraft(q);
           q.activeId = item.id; q.openedAt = Date.now(); q.workflowActive = true; write(q);
-          location.href = 'https://' + location.hostname + '/messages.php#/p=compose&XID=' + item.id + '&blpm=' + q.openedAt;
+          if (typeof blPda!=='undefined' && blPda) return blFlushMail().then(navigate).catch(report);
+          navigate();
+          function navigate(){ location.href = 'https://' + location.hostname + '/messages.php#/p=compose&XID=' + item.id + '&blpm=' + q.openedAt; }
         }
         function openNext(q) {
           checkDraft(q);
@@ -649,11 +711,11 @@
           sendError = ''; renderedSig = ''; render();
         }
         function signature(q,d) { return JSON.stringify([location.href,q,d && d.createdAt]); }
-        function markAndNext(expectedId) {
+        async function markAndNext(expectedId) {
           var latest = getQueue(), current = currentItem(latest);
           if (!current || current.status !== 'pending' || current.id !== expectedId || (onCompose() && composeId() !== current.id)) throw new Error('Selected member changed or queue expired.');
           var at = Date.now();
-          recordSent(current,at);
+          await recordSent(current,at);
           current.status = 'sent'; current.receiptSaved = true; latest.activeId = null; latest.workflowActive = latest.items.some(function (i) { return i.status === 'pending'; }); write(latest);
           if (!newerDraft(latest,getDraft()) && latest.items.some(function (i) { return i.status === 'pending'; })) openNext(latest);
           else { renderedSig = ''; render(); }
@@ -666,10 +728,14 @@
           checkDraft(getQueue());
           var latest=getQueue(),current=currentItem(latest);
           if(!current || current.id!==expectedId || itemKey(current)!==itemKey(item))throw new Error('Assignment changed. Review again.');
-          recordSent(current,Date.now());
+          const saving=recordSent(current,Date.now());
+          if (saving) return saving.then(finish);
+          finish();
+          function finish(){
           current.status='skipped';current.markedAt=Date.now();latest.activeId=null;
           latest.workflowActive=latest.items.some(function(i){return i.status==='pending';});write(latest);
           if(latest.workflowActive)openNext(latest);else{renderedSig='';render();}
+          }
         }
         async function rebuild() {
           await refreshMessageHistory();
@@ -783,6 +849,7 @@
         }
         async function sendCurrent() {
           setStatus('Syncing Manager and messages across your devices…');
+          if (typeof blPda!=='undefined' && blPda) await blSavePda(sharedHistoryKey(),historyRead);
           await refreshMessageHistory();
           var q=getQueue(),item=currentItem(q),button=nativeSendFind();
           if (!button) throw new Error('Torn Send is not ready. Wait briefly and try again.');
@@ -795,6 +862,7 @@
           button=nativeSendFind();
           if(!button || button.isConnected===false)throw new Error('Torn Send is not ready. Your message has not been sent.');
           armSend(q,item);
+          if (typeof blPda!=='undefined' && blPda) await blFlushMail();
           // Trigger Torn's normal form workflow; never call a messaging API.
           button.click(); render();
         }
@@ -810,8 +878,13 @@
             delete q.sendAttempt;write(q);sendError='Send not confirmed. Check Torn before trying again.';renderedSig='';return;
           }
           if (!successFor(item,attempt))return;
-          recordSent(item,Date.now());item.status='sent';item.receiptSaved=true;
+          const saving=recordSent(item,Date.now());
+          if (saving) return saving.then(finish);
+          finish();
+          function finish(){
+          item.status='sent';item.receiptSaved=true;
           delete q.sendAttempt;q.cooldownUntil=Date.now()+10000;write(q);filledId=null;sendError='';renderedSig='';
+          }
         }
         function skipCurrent() {
           var q=getQueue(),item=currentItem(q);checkDraft(q);
@@ -894,7 +967,7 @@
           control('Skip',skipCurrent,ready && !sending && !newer);
           var tools=element('div');tools.className='bl-pm-actions bl-pm-tools';panel.appendChild(tools);
           primary=tools;
-          var already=control('Already sent',function(){skipPreviouslySent(item.id);},ready && !sending && !newer);already.title='Record this exact assignment as already sent and skip it, after confirmation.';
+          var already=control('Already sent',function(){return skipPreviouslySent(item.id);},ready && !sending && !newer);already.title='Record this exact assignment as already sent and skip it, after confirmation.';
           control('Refresh queue',rebuild,!!q && !sending);
           var status=element('div');status.id='bl-pm-status';status.setAttribute('aria-live','polite');status.style.cssText='margin-top:8px;white-space:pre-wrap;color:#ffe39c;overflow-wrap:anywhere';panel.appendChild(status);
           var sync=historySyncStatus(),syncLabel=element('div',sync?sync.message:'Sent history needs sync.');syncLabel.style.cssText='margin-top:8px;color:#a9c9da';panel.appendChild(syncLabel);
@@ -1036,15 +1109,19 @@
         document.addEventListener('submit',guardFilledMessage,true);
         window.addEventListener('black-ledger-roster-updated',function(){guardFilledMessage();tick();});
         window.addEventListener('storage',function(event){if(event.key==='black-ledger-verified-roster-v1'){guardFilledMessage();tick();}});
-        function tick() {
-          if (!document.body) return;
+        async function tick() {
+          if (!document.body || blSaving) return;
           try {
             const roster=blRoster();
-            if (roster && Date.now()-roster.checkedAt<=15*60000 && blReceiptBackup(sharedHistoryKey())) historyRead();
+            if (roster && Date.now()-roster.checkedAt<=15*60000) {
+              const key=sharedHistoryKey();
+              if (blPda && !blChecked.has(key)) await blSavePda(key,historyRead);
+              if (!blPda && blReceiptBackup(key)) historyRead();
+            }
             var launcher = document.getElementById(launcherId); if (launcher) launcher.remove();
             mountManagerControl();
             if (lastUrl !== location.href) { lastUrl = location.href; renderedSig = ''; }
-            confirmSend();
+            await confirmSend();
             render();
             const diagnostic=document.getElementById('black-ledger-pm-diagnostic');
             if (diagnostic) diagnostic.remove();
