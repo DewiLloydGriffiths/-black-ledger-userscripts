@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.46
+// @version      1.9.47
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -42,6 +42,110 @@
   let plannerState = null;
   // Shared, device-local membership contract. Never infer departures from OC slots.
   // Recover space from expired drafts, finished messages and replaceable caches.
+  // Only these records belong to the shared mail workflow.
+  function blMailKey(key) {
+    return key === 'black-ledger-oc-newsletter-draft-v1' || key === 'black-ledger-oc-pm-queue-v1' ||
+      /^black-ledger-(?:oc-pm-shared|message-claim|spawn-review|invitation-decisions)-v1:[1-9]\d*:[1-9]\d*(?::request|:status)?$/.test(key);
+  }
+  // Manager owns one durable mailbox. Script-private GM stores are isolated
+  // in PDA. Only Helper's mail operations cross the document boundary.
+  function blNativeMail(key, op, value) {
+    const slot='bl-native-mail-v1:'+key;
+    const stored=GM_getValue(slot,null);
+    if (stored != null && typeof stored !== 'string') throw new Error('Cannot read native mail storage.');
+    if (op==='get' && stored != null) return stored || null;
+    let legacy=null;
+    if (op==='get') {
+      if (blSessionKey(key)) {
+        try { legacy=sessionStorage.getItem('bl-mail-fallback:'+key); } catch (_) {}
+      }
+      if (legacy===null) legacy=localStorage.getItem(key);
+      if (legacy===null) return null;
+      value=legacy.startsWith('{"blReceipts":2,') && key.startsWith('black-ledger-oc-pm-shared-v1:')
+        ? blExpandHistory(legacy) : legacy;
+      // Bad legacy data must remain recoverable at its original location.
+      JSON.parse(value);
+    }
+    // A tombstone prevents an old fallback in a second tab from reappearing.
+    const next=op==='remove'?'':value;
+    try {
+      GM_setValue(slot,next);
+      if (GM_getValue(slot,null)!==next) throw new Error();
+    } catch (_) {
+      throw new Error('Manager could not verify native mail storage. Check its PDA storage limit before continuing.');
+    }
+    try { localStorage.removeItem(key); } catch (_) {}
+    if (blSessionKey(key)) try { sessionStorage.removeItem('bl-mail-fallback:'+key); } catch (_) {}
+    return next || null;
+  }
+  function blUseNativeMail(key) {
+    return blMailKey(key) && typeof GM_getValue==='function' && typeof GM_setValue==='function';
+  }
+
+  function installMailStorage() {
+    document.addEventListener('bl-mail-store-v1',event=>{
+      let msg;
+      try { msg=JSON.parse(event.detail); } catch (_) { return; }
+      if (!/^[a-f0-9-]{36}$/.test(msg?.id) || typeof msg.key!=='string' || !blMailKey(msg.key)) return;
+      const {key,op,value}=msg;
+      let reply;
+      try {
+        const roster=blRoster();
+        if (!roster && op==='get' && (key==='black-ledger-oc-pm-queue-v1' || key==='black-ledger-oc-newsletter-draft-v1')) {
+          document.dispatchEvent(new CustomEvent('bl-mail-reply-'+msg.id,{detail:'{"raw":null}'}));
+          return;
+        }
+        if (!roster) throw new Error('Verify your Manager roster before using messages.');
+        const scope=roster.viewerId+':'+roster.factionId;
+        const history='black-ledger-oc-pm-shared-v1:'+scope;
+        const claim='black-ledger-message-claim-v1:'+scope;
+        const queue='black-ledger-oc-pm-queue-v1', draft='black-ledger-oc-newsletter-draft-v1';
+        if (op==='get' && [history,queue,draft,history+':status',claim+':status',
+            'black-ledger-spawn-review-v1:'+scope,'black-ledger-invitation-decisions-v1:'+scope].includes(key)) {
+          let raw=blStorageGet(key);
+          if (raw && (key===queue || key===draft)) {
+            const row=JSON.parse(raw);
+            if (row.viewerId!==roster.viewerId || String(row.factionId)!==String(roster.factionId)) raw=null;
+          }
+          reply={raw};
+        } else if (op==='set' && [history,queue,history+':request',claim+':request'].includes(key)) {
+          blRequireRoster();
+          if (typeof value!=='string' || value.length>1000000) throw new Error('Invalid mail record.');
+          const row=JSON.parse(value);
+          if (key!==claim+':request' && (row.viewerId!==roster.viewerId || String(row.factionId)!==String(roster.factionId)))
+            throw new Error('Mail account changed. Refresh the page.');
+          if (key===queue && (!Array.isArray(row.items) || row.items.some(item=>!roster.memberIds.includes(String(item.id)))))
+            throw new Error('Mail queue no longer matches the roster.');
+          if (key===history) {
+            // Helper may add receipts, never erase another member or roll back
+            // a newer receipt that arrived in a different tab.
+            const old=JSON.parse(blStorageGet(key) || 'null');
+            if (row.version!==1 || !row.members || !row.pending) throw new Error('Invalid receipt history.');
+            for (const [id,prior] of Object.entries(old?.members || {})) {
+              const next=row.members[id];
+              if (!next || next.sentAt<prior.sentAt || (next.sentAt===prior.sentAt && next.eventId!==prior.eventId))
+                throw new Error('Sent history changed. Refresh before continuing.');
+            }
+            for (const [id,next] of Object.entries(row.members)) {
+              if (JSON.stringify(next)===JSON.stringify(old?.members?.[id])) continue;
+              const upload=row.pending[id];
+              if (!roster.memberIds.includes(id) || !upload || upload.recipient_id!==id ||
+                  !Number.isSafeInteger(next.sentAt) || next.sentAt<1 || next.sentAt>Date.now()+60000 ||
+                  typeof next.key!=='string' || !/^[0-9a-f-]{36}$/.test(next.eventId) ||
+                  upload.sent_at!==next.sentAt || upload.event_id!==next.eventId || upload.assignment_key!==next.key)
+                throw new Error('The new receipt does not match the pending upload.');
+            }
+            for (const id of Object.keys(old?.pending || {}))
+              if (!row.pending[id]) throw new Error('An upload is pending. Refresh sent history.');
+          }
+          blStorageSet(key,value);
+          reply={ok:true};
+        } else throw new Error('Unsupported mail operation.');
+      } catch (error) { reply={error:String(error.message || 'Mail storage unavailable.')}; }
+      document.dispatchEvent(new CustomEvent('bl-mail-reply-'+msg.id,{detail:JSON.stringify(reply)}));
+    });
+  }
+
   function blSessionKey(key) {
     return key === 'black-ledger-oc-newsletter-draft-v1' || key === 'black-ledger-oc-pm-queue-v1' || /^black-ledger-oc-pm-shared-v1:[1-9]\d*:[1-9]\d*:(request|status)$/.test(key);
   }
@@ -54,8 +158,9 @@
       /^black-ledger-workspace-sync-v1:[1-9]\d*:[1-9]\d*(?::conflict)?$/.test(key);
   }
   function blStorageGet(key) {
+    if (typeof blUseNativeMail==='function' && blUseNativeMail(key)) return blNativeMail(key,'get');
     // Manager-private bookkeeping is shared by this userscript across its pages.
-    // Never put helper-visible queues or sent receipts in private GM storage.
+
     if(blManagerStorageKey(key) && typeof GM_getValue==='function') {
       const value=GM_getValue('bl-storage-fallback:'+key,null);if(typeof value==='string')return value;
     }
@@ -83,6 +188,7 @@
     return JSON.stringify({...meta, members, pending});
   }
   function blStorageRemove(key) {
+    if (typeof blUseNativeMail==='function' && blUseNativeMail(key)) return blNativeMail(key,'remove');
     if(blManagerStorageKey(key) && typeof GM_getValue==='function' &&
         typeof GM_getValue('bl-storage-fallback:'+key,null)==='string') {
       // Remove the legacy copy first so it cannot reappear after clearing GM storage.
@@ -139,6 +245,7 @@
   }
 
   function blStorageSet(key, value) {
+    if (typeof blUseNativeMail==='function' && blUseNativeMail(key)) return blNativeMail(key,'set',value);
     const privateKey=blManagerStorageKey(key);
     const savePrivate=()=>{
       GM_setValue('bl-storage-fallback:'+key,value);
@@ -909,6 +1016,7 @@
     try {const result=await sharedPlannerRequest();if(sharedPlannerBusy || plannerBusy)return;if(result.snapshot && Date.now()-result.snapshot.snapshot.scannedAt<5*60000 && (!plannerState?.shared || Number(result.snapshot.revision)>plannerState.revision)){acceptSharedPlanner(result.snapshot);renderPlannerIfOpen();}}catch(_){}finally{sharedPlannerPullBusy=false;}
   }
 
+  installMailStorage();
   installMessageHistorySync();
   installMessageSendClaims();
   // Keep membership checks running while mailing, even when the OC tab is closed.

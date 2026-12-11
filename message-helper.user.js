@@ -1,12 +1,14 @@
 // ==UserScript==
 // @name         Black Ledger OC Message Helper
 // @namespace    https://www.torn.com/
-// @version      1.8.33
+// @version      1.8.34
 // @description  Prepare personal OC assignment messages from the Manager draft. Review and send each through Torn.
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
 // @run-at       document-idle
-// @grant        none
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        unsafeWindow
 // @license      MIT
 // @downloadURL https://update.greasyfork.org/scripts/599035/Black%20Ledger%20OC%20Message%20Helper.user.js
 // @updateURL https://update.greasyfork.org/scripts/599035/Black%20Ledger%20OC%20Message%20Helper.meta.js
@@ -15,6 +17,51 @@
   'use strict';
   // Shared, device-local membership contract. Never infer departures from OC slots.
   // Recover space from expired drafts, finished messages and replaceable caches.
+  // Only these records belong to the shared mail workflow.
+  function blMailKey(key) {
+    return key === 'black-ledger-oc-newsletter-draft-v1' || key === 'black-ledger-oc-pm-queue-v1' ||
+      /^black-ledger-(?:oc-pm-shared|message-claim|spawn-review|invitation-decisions)-v1:[1-9]\d*:[1-9]\d*(?::request|:status)?$/.test(key);
+  }
+  // Use a string payload across isolated userscript worlds (including Firefox).
+  // Never create a second, stale local queue if Manager is missing.
+  function blMailRequest(key,op,value) {
+    const id=crypto.randomUUID(), channel='bl-mail-reply-'+id;
+    let reply;
+    const receive=event=>{reply=JSON.parse(event.detail);};
+    document.addEventListener(channel,receive);
+    try {
+      document.dispatchEvent(new CustomEvent('bl-mail-store-v1',{detail:JSON.stringify({id,key,op,value})}));
+    } finally { document.removeEventListener(channel,receive); }
+    if (!reply) throw new Error('Enable OC Manager 1.9.47 or later and reload this page. Mail storage is unavailable.');
+    if (reply.error) throw new Error(reply.error);
+    if (op==='set' && reply.ok!==true) throw new Error('Manager did not confirm mail storage.');
+    return reply.raw;
+  }
+
+  // Keep one unacknowledged send per sender/faction. A new send must
+  // reconcile this record first. Never replay a click or send a message.
+  function blReceiptBackup(key,receipt) {
+    if (typeof GM_getValue!=='function' || typeof GM_setValue!=='function') return null;
+    const slot='bl-unconfirmed-storage-v1:'+key;
+    if (receipt===undefined) return JSON.parse(GM_getValue(slot,'') || 'null');
+    const raw=receipt ? JSON.stringify(receipt) : '';
+    GM_setValue(slot,raw);
+    if (GM_getValue(slot,null)!==raw) throw new Error('Helper could not verify its native receipt backup. Check PDA storage.');
+  }
+  function blRecoverReceipt(key,h) {
+    const receipt=blReceiptBackup(key);
+    if (!receipt) return;
+    const id=receipt.recipient_id, old=h.members[id];
+    if (!old || old.sentAt<receipt.sent_at) {
+      h.members[id]={key:receipt.assignment_key,sentAt:receipt.sent_at,eventId:receipt.event_id};
+      h.pending[id]=receipt;
+      blStorageSet(key,JSON.stringify(h));
+    } else if (old.sentAt===receipt.sent_at && old.eventId!==receipt.event_id) {
+      throw new Error('Conflicting sent assignments. Check Torn before continuing.');
+    }
+    blReceiptBackup(key,null);
+  }
+
   function blSessionKey(key) {
     return key === 'black-ledger-oc-newsletter-draft-v1' || key === 'black-ledger-oc-pm-queue-v1' || /^black-ledger-oc-pm-shared-v1:[1-9]\d*:[1-9]\d*:(request|status)$/.test(key);
   }
@@ -22,6 +69,7 @@
     try { return blSessionKey(key) && sessionStorage.getItem('bl-mail-fallback:'+key)!==null; } catch (_) { return false; }
   }
   function blStorageGet(key) {
+    if (typeof blMailKey==='function' && blMailKey(key)) return blMailRequest(key,'get');
     if (blSessionKey(key)) {
       try { const value=sessionStorage.getItem('bl-mail-fallback:'+key); if(value!==null)return value; } catch (_) {}
     }
@@ -94,6 +142,7 @@
   }
 
   function blStorageSet(key, value) {
+    if (typeof blMailKey==='function' && blMailKey(key)) return blMailRequest(key,'set',value);
     if(blSessionKey(key)) {
       try { if(sessionStorage.getItem('bl-mail-fallback:'+key)!==null) { sessionStorage.setItem('bl-mail-fallback:'+key,value);return; } } catch (_) {}
     }
@@ -308,6 +357,7 @@
           var h=raw?JSON.parse(raw):{version:1,viewerId:r.viewerId,factionId:r.factionId,members:{},pending:{}};
           if(h.version!==1 || h.viewerId!==r.viewerId || h.factionId!==r.factionId || !h.members || !h.pending)
             throw new Error('Message history is unreadable. Nothing changed.');
+          if (typeof blRecoverReceipt==='function') blRecoverReceipt(sharedHistoryKey(),h);
           return h;
         }
         function historySyncStatus() {
@@ -372,11 +422,28 @@
           if(!blAllowed(item.id))throw new Error('This member is no longer in the verified roster.');
           var key=itemKey(item);
           if(!key)throw new Error('Cannot save assignment history for '+item.name);
-          var h=historyRead(),eventId=crypto.randomUUID();
-          h.members[String(item.id)]={key:key,sentAt:at,eventId:eventId};
-          h.pending[String(item.id)]={recipient_id:String(item.id),assignment_key:key,sent_at:at,event_id:eventId};
-          blStorageSet(sharedHistoryKey(),JSON.stringify(h));
-          // Receipt is durable before any network operation or navigation.
+          const storageKey=sharedHistoryKey(),id=String(item.id),eventId=crypto.randomUUID();
+          const receipt={recipient_id:id,assignment_key:key,sent_at:at,event_id:eventId};
+          if (typeof blReceiptBackup==='function' && typeof GM_getValue==='function' && typeof GM_setValue==='function') {
+            // Journal before even reading Manager. If its script is interrupted
+            // after Torn confirms, the same event ID is retried on next load.
+            const previous=blReceiptBackup(storageKey);
+            if (previous) {
+              historyRead();
+              if (previous.recipient_id===id && previous.assignment_key===key) return;
+            }
+            let saved=false;
+            try { blReceiptBackup(storageKey,receipt); saved=true; }
+            catch (_) { /* Still try the independent Manager store after a confirmed send. */ }
+            if (saved) {
+              historyRead(); // Reconcile and clear only after Manager acknowledges.
+              return;
+            }
+          }
+          const h=historyRead();
+          h.members[id]={key:key,sentAt:at,eventId:eventId};
+          h.pending[id]=receipt;
+          blStorageSet(storageKey,JSON.stringify(h));
         }
         function importSentQueue() {
           // Only migrate receipts whose queue explicitly identifies this sender/faction.
@@ -505,7 +572,8 @@
           var r = el.getBoundingClientRect(); return r.width > 20 && r.height > 12;
         }
         function tinyFor(editor) {
-            var api = window.tinymce || window.tinyMCE, match = null;
+            var page = typeof unsafeWindow!=='undefined' ? unsafeWindow : window;
+            var api = page.tinymce || page.tinyMCE, match = null;
             if (!api) return null;
             if (editor && editor.id && api.get) { var byId = api.get(editor.id); if (byId && byId.getBody) match = byId; }
             if (!match && api.editors) Array.prototype.forEach.call(api.editors, function (ed) {
@@ -971,16 +1039,20 @@
         function tick() {
           if (!document.body) return;
           try {
+            const roster=blRoster();
+            if (roster && Date.now()-roster.checkedAt<=15*60000 && blReceiptBackup(sharedHistoryKey())) historyRead();
             var launcher = document.getElementById(launcherId); if (launcher) launcher.remove();
             mountManagerControl();
             if (lastUrl !== location.href) { lastUrl = location.href; renderedSig = ''; }
             confirmSend();
             render();
+            const diagnostic=document.getElementById('black-ledger-pm-diagnostic');
+            if (diagnostic) diagnostic.remove();
           } catch (error) {
-            if(location.pathname!=='/messages.php' || pmRecipient || pmLaunchStamp())startupStatus(error.message || String(error));
+            if((isOcContext() && document.getElementById('black-ledger-oc-manager-panel')) || pmRecipient || pmLaunchStamp())startupStatus(error.message || String(error));
             var status = document.getElementById('black-ledger-oc-manager-pm-status');
             if (status) status.textContent = error.message || String(error);
-            else if (location.pathname === '/messages.php' && read(queueKey) && read(queueKey).activeId) report(error);
+            else if (location.pathname === '/messages.php' && pmRecipient) report(error);
           }
         }
         window.addEventListener('hashchange',tick);
@@ -1007,5 +1079,5 @@
       marker.textContent = 'OC PM v1.8: ' + (error.message || String(error)); document.body.appendChild(marker);
     }
   }
-  boot();
+  if (['/factions.php','/organizedcrimes.php','/messages.php'].includes(location.pathname)) boot();
 })();
