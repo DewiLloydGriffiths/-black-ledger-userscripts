@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.44
+// @version      1.9.45
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -41,8 +41,7 @@
   // History sync also runs on compose pages, which return before planner setup.
   let plannerState = null;
   // Shared, device-local membership contract. Never infer departures from OC slots.
-  // Recover only replaceable caches; never delete Torn data, CPR observations,
-  // message queues, sent receipts, membership verification or preferences.
+  // Recover space from expired drafts, finished messages and replaceable caches.
   function blSessionKey(key) {
     return key === 'black-ledger-oc-newsletter-draft-v1' || key === 'black-ledger-oc-pm-queue-v1' || /^black-ledger-oc-pm-shared-v1:[1-9]\d*:[1-9]\d*:(request|status)$/.test(key);
   }
@@ -78,6 +77,49 @@
     localStorage.removeItem(key);
   }
 
+  function blCompactMessageItem(item) {
+    if (item.status === 'sent' && item.receiptSaved !== true) return item;
+    if (!['sent', 'skipped', 'deferred'].includes(item.status)) return item;
+    const {id, name, status, receiptSaved} = item;
+    return {id, name, status, receiptSaved};
+  }
+
+  function blReclaimMessageStorage(exclude, now = Date.now()) {
+    const draftKey = 'black-ledger-oc-newsletter-draft-v1';
+    const queueKey = 'black-ledger-oc-pm-queue-v1';
+    const expired = row => Number.isFinite(row?.createdAt) && row.createdAt > 0 &&
+      now > Math.min(row.createdAt + 3600000, Number(row.expiresAt || Infinity));
+    let reclaimed = false;
+    for (const store of [localStorage, typeof sessionStorage === 'undefined' ? null : sessionStorage]) {
+      if (!store) continue;
+      const prefix = store === localStorage ? '' : 'bl-mail-fallback:';
+      try {
+        const draft = JSON.parse(store.getItem(prefix + draftKey));
+        if (exclude !== draftKey && expired(draft)) {
+          store.removeItem(prefix + draftKey);
+          reclaimed ||= store === localStorage;
+        }
+      } catch (_) {}
+      if (exclude === queueKey) continue;
+      try {
+        const raw = store.getItem(prefix + queueKey), queue = JSON.parse(raw);
+        if (!Array.isArray(queue?.items) || queue.sendAttempt) continue;
+        const legacySent = queue.items.some(item => item.status === 'sent' && item.receiptSaved !== true);
+        if (expired(queue) && !legacySent) {
+          store.removeItem(prefix + queueKey);
+          reclaimed ||= store === localStorage;
+          continue;
+        }
+        const compact = JSON.stringify({...queue, items:queue.items.map(blCompactMessageItem)});
+        if (compact.length < raw.length) {
+          store.setItem(prefix + queueKey, compact);
+          reclaimed ||= store === localStorage;
+        }
+      } catch (_) {}
+    }
+    return reclaimed;
+  }
+
   function blStorageSet(key, value) {
     const privateKey=blManagerStorageKey(key);
     const savePrivate=()=>{
@@ -103,6 +145,10 @@
     };
     try { saveLocal(); return; }
     catch (error) { if (!quota(error)) throw error; }
+    if (blReclaimMessageStorage(key)) {
+      try { saveLocal(); return; }
+      catch (error) { if (!quota(error)) throw error; }
+    }
     const caches = [];
     for (let i=0; i<localStorage.length; i++) {
       const candidate=localStorage.key(i);
@@ -114,6 +160,31 @@
       localStorage.removeItem(cache);
       try { saveLocal(); return; }
       catch (error) { if (!quota(error)) throw error; }
+    }
+    if (/^black-ledger-oc-pm-shared-v1:[1-9]\d*:[1-9]\d*$/.test(key)) {
+      const draftKey = 'black-ledger-oc-newsletter-draft-v1', fallbackKey = 'bl-mail-fallback:' + draftKey;
+      const raw = localStorage.getItem(draftKey);
+      let moved = false;
+      try {
+        const draft = JSON.parse(raw), fallback = sessionStorage.getItem(fallbackKey);
+        if (draft && key === 'black-ledger-oc-pm-shared-v1:' + draft.viewerId + ':' + draft.factionId &&
+            (fallback === null || fallback === raw) && Array.isArray(draft.recipients)) {
+          sessionStorage.setItem(fallbackKey, raw);
+          if (sessionStorage.getItem(fallbackKey) !== raw) throw new Error('Draft backup failed.');
+          localStorage.removeItem(draftKey);
+          moved = true;
+        }
+      } catch (_) {}
+      if (moved) {
+        try { saveLocal(); return; }
+        catch (error) {
+          try {
+            localStorage.setItem(draftKey, raw);
+            sessionStorage.removeItem(fallbackKey);
+          } catch (_) {} // Keep the tab copy if restoring local storage fails.
+          if (!quota(error)) throw error;
+        }
+      }
     }
     if(blSessionKey(key)) {
       try { sessionStorage.setItem('bl-mail-fallback:'+key,value);return; } catch (_) {}
@@ -132,8 +203,7 @@
       for (let i = 0; i < localStorage.length; i++) keys.push(localStorage.key(i));
       for (const key of keys) {
         if (!(/^black-ledger-planner-snapshot-v1:[1-9]\d*$/.test(key) ||
-              /^black-ledger-spawn-review-v1:/.test(key) ||
-              key === 'black-ledger-oc-newsletter-draft-v1')) continue;
+              /^black-ledger-spawn-review-v1:/.test(key))) continue;
         try {
           const row = JSON.parse(localStorage.getItem(key));
           const at = row?.scannedAt ?? row?.snapshot?.scannedAt ?? row?.createdAt ?? row?.expiresAt;
@@ -143,6 +213,7 @@
     } catch (_) {} // Storage restrictions must not prevent the launcher loading.
   }
   blCleanupOldLocalData();
+  try { blReclaimMessageStorage(); } catch (_) {}
 
   function blViewer() {
     try { return String(JSON.parse(document.getElementById('torn-user')?.value || 'null')?.id || ''); }

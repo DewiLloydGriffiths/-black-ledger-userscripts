@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Message Helper
 // @namespace    https://www.torn.com/
-// @version      1.8.31
+// @version      1.8.32
 // @description  Prepare personal OC assignment messages from the Manager draft. Review and send each through Torn.
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
@@ -14,8 +14,7 @@
 (function () {
   'use strict';
   // Shared, device-local membership contract. Never infer departures from OC slots.
-  // Recover only replaceable caches; never delete Torn data, CPR observations,
-  // message queues, sent receipts, membership verification or preferences.
+  // Recover space from expired drafts, finished messages and replaceable caches.
   function blSessionKey(key) {
     return key === 'black-ledger-oc-newsletter-draft-v1' || key === 'black-ledger-oc-pm-queue-v1' || /^black-ledger-oc-pm-shared-v1:[1-9]\d*:[1-9]\d*:(request|status)$/.test(key);
   }
@@ -33,6 +32,49 @@
     localStorage.removeItem(key);
   }
 
+  function blCompactMessageItem(item) {
+    if (item.status === 'sent' && item.receiptSaved !== true) return item;
+    if (!['sent', 'skipped', 'deferred'].includes(item.status)) return item;
+    const {id, name, status, receiptSaved} = item;
+    return {id, name, status, receiptSaved};
+  }
+
+  function blReclaimMessageStorage(exclude, now = Date.now()) {
+    const draftKey = 'black-ledger-oc-newsletter-draft-v1';
+    const queueKey = 'black-ledger-oc-pm-queue-v1';
+    const expired = row => Number.isFinite(row?.createdAt) && row.createdAt > 0 &&
+      now > Math.min(row.createdAt + 3600000, Number(row.expiresAt || Infinity));
+    let reclaimed = false;
+    for (const store of [localStorage, typeof sessionStorage === 'undefined' ? null : sessionStorage]) {
+      if (!store) continue;
+      const prefix = store === localStorage ? '' : 'bl-mail-fallback:';
+      try {
+        const draft = JSON.parse(store.getItem(prefix + draftKey));
+        if (exclude !== draftKey && expired(draft)) {
+          store.removeItem(prefix + draftKey);
+          reclaimed ||= store === localStorage;
+        }
+      } catch (_) {}
+      if (exclude === queueKey) continue;
+      try {
+        const raw = store.getItem(prefix + queueKey), queue = JSON.parse(raw);
+        if (!Array.isArray(queue?.items) || queue.sendAttempt) continue;
+        const legacySent = queue.items.some(item => item.status === 'sent' && item.receiptSaved !== true);
+        if (expired(queue) && !legacySent) {
+          store.removeItem(prefix + queueKey);
+          reclaimed ||= store === localStorage;
+          continue;
+        }
+        const compact = JSON.stringify({...queue, items:queue.items.map(blCompactMessageItem)});
+        if (compact.length < raw.length) {
+          store.setItem(prefix + queueKey, compact);
+          reclaimed ||= store === localStorage;
+        }
+      } catch (_) {}
+    }
+    return reclaimed;
+  }
+
   function blStorageSet(key, value) {
     if(blSessionKey(key)) {
       try { if(sessionStorage.getItem('bl-mail-fallback:'+key)!==null) { sessionStorage.setItem('bl-mail-fallback:'+key,value);return; } } catch (_) {}
@@ -44,6 +86,10 @@
     };
     try { saveLocal(); return; }
     catch (error) { if (!quota(error)) throw error; }
+    if (blReclaimMessageStorage(key)) {
+      try { saveLocal(); return; }
+      catch (error) { if (!quota(error)) throw error; }
+    }
     const caches = [];
     for (let i=0; i<localStorage.length; i++) {
       const candidate=localStorage.key(i);
@@ -55,6 +101,31 @@
       localStorage.removeItem(cache);
       try { saveLocal(); return; }
       catch (error) { if (!quota(error)) throw error; }
+    }
+    if (/^black-ledger-oc-pm-shared-v1:[1-9]\d*:[1-9]\d*$/.test(key)) {
+      const draftKey = 'black-ledger-oc-newsletter-draft-v1', fallbackKey = 'bl-mail-fallback:' + draftKey;
+      const raw = localStorage.getItem(draftKey);
+      let moved = false;
+      try {
+        const draft = JSON.parse(raw), fallback = sessionStorage.getItem(fallbackKey);
+        if (draft && key === 'black-ledger-oc-pm-shared-v1:' + draft.viewerId + ':' + draft.factionId &&
+            (fallback === null || fallback === raw) && Array.isArray(draft.recipients)) {
+          sessionStorage.setItem(fallbackKey, raw);
+          if (sessionStorage.getItem(fallbackKey) !== raw) throw new Error('Draft backup failed.');
+          localStorage.removeItem(draftKey);
+          moved = true;
+        }
+      } catch (_) {}
+      if (moved) {
+        try { saveLocal(); return; }
+        catch (error) {
+          try {
+            localStorage.setItem(draftKey, raw);
+            sessionStorage.removeItem(fallbackKey);
+          } catch (_) {} // Keep the tab copy if restoring local storage fails.
+          if (!quota(error)) throw error;
+        }
+      }
     }
     if(blSessionKey(key)) {
       try { sessionStorage.setItem('bl-mail-fallback:'+key,value);return; } catch (_) {}
@@ -170,7 +241,12 @@
         var pmRecipient = null, pmInbox = false, lastUrl = '', renderedSig = '', preparationError = '', preparationBusy = false, preparationStage = '', toolbarActionBusy = false;
         var buttonCss = 'background:#245679;color:#fff;-webkit-text-fill-color:#fff;border:1px solid #72caff;border-radius:6px;padding:8px 12px;margin:0;min-height:44px;font:bold 13px sans-serif';
         function read(key) { var raw = blStorageGet(key); return raw ? blFilterStore(key,JSON.parse(raw)) : null; }
-        function write(q) { blStorageSet(queueKey, JSON.stringify(blForWrite(queueKey,q))); document.dispatchEvent(new Event('black-ledger-workspace-dirty')); }
+        function write(q) {
+          var filtered = blForWrite(queueKey,q);
+          filtered.items = filtered.items.map(blCompactMessageItem);
+          blStorageSet(queueKey, JSON.stringify(filtered));
+          document.dispatchEvent(new Event('black-ledger-workspace-dirty'));
+        }
         function fresh(d) { return d && Number(d.createdAt) > 0 && Date.now() - Number(d.createdAt) <= maxAge && Date.now() <= Number(d.expiresAt || Number(d.createdAt) + maxAge); }
         function getDraft() { var d = read(draftKey); return fresh(d) && Array.isArray(d.recipients) && d.recipients.length && d.text ? d : null; }
         function getQueue() { var q = read(queueKey); return fresh(q) && Array.isArray(q.items) ? q : null; }
@@ -250,7 +326,7 @@
           var key=itemKey(item);
           if(!key)throw new Error('Cannot save assignment history for '+item.name);
           var h=historyRead(),eventId=crypto.randomUUID();
-          h.members[String(item.id)]={key:key,name:item.name,sentAt:at,eventId:eventId};
+          h.members[String(item.id)]={key:key,sentAt:at,eventId:eventId};
           h.pending[String(item.id)]={recipient_id:String(item.id),assignment_key:key,sent_at:at,event_id:eventId};
           blStorageSet(sharedHistoryKey(),JSON.stringify(h));
           // Receipt is durable before any network operation or navigation.
@@ -259,17 +335,24 @@
           // Only migrate receipts whose queue explicitly identifies this sender/faction.
           var r=blRequireRoster(),q=read(queueKey),h=historyRead(),changed=false;
           if(!q || q.viewerId!==r.viewerId || q.factionId!==r.factionId || !Array.isArray(q.items))return;
+          var settled = [];
           q.items.forEach(function(item){
-            if(item.status!=='sent' || !blAllowed(item.id))return;
+            if(item.status!=='sent' || item.receiptSaved || !blAllowed(item.id))return;
             var at=Number(item.markedAt || q.createdAt),key=itemKey(item),old=h.members[String(item.id)];
             if(key && at>0 && at<=Date.now()+60000 && (!old || at>Number(old.sentAt))) {
               var eventId=crypto.randomUUID();
-              h.members[String(item.id)]={key:key,name:item.name,sentAt:at,eventId:eventId};
+              h.members[String(item.id)]={key:key,sentAt:at,eventId:eventId};
               h.pending[String(item.id)]={recipient_id:String(item.id),assignment_key:key,sent_at:at,event_id:eventId};
               changed=true;
             }
+            if (key && at>0 && at<=Date.now()+60000 && h.members[String(item.id)]?.sentAt>=at)
+              settled.push(item);
           });
           if(changed)blStorageSet(sharedHistoryKey(),JSON.stringify(h));
+          if (!q.sendAttempt && settled.length) {
+            settled.forEach(function(item){item.receiptSaved=true;});
+            write(q);
+          }
         }
         function newerDraft(q,d) { return d && Number(d.createdAt) !== Number(q.draftCreatedAt); }
         function checkSpawnReview(d) {
@@ -456,7 +539,7 @@
           if (!current || current.status !== 'pending' || current.id !== expectedId || (onCompose() && composeId() !== current.id)) throw new Error('Selected member changed or queue expired.');
           var at = Date.now();
           recordSent(current,at);
-          current.status = 'sent'; current.markedAt = at; latest.activeId = null; latest.workflowActive = latest.items.some(function (i) { return i.status === 'pending'; }); write(latest);
+          current.status = 'sent'; current.receiptSaved = true; latest.activeId = null; latest.workflowActive = latest.items.some(function (i) { return i.status === 'pending'; }); write(latest);
           if (!newerDraft(latest,getDraft()) && latest.items.some(function (i) { return i.status === 'pending'; })) openNext(latest);
           else { renderedSig = ''; render(); }
         }
@@ -612,7 +695,7 @@
             delete q.sendAttempt;write(q);sendError='Send not confirmed. Check Torn before trying again.';renderedSig='';return;
           }
           if (!successFor(item,attempt))return;
-          recordSent(item,Date.now());item.status='sent';item.markedAt=Date.now();
+          recordSent(item,Date.now());item.status='sent';item.receiptSaved=true;
           delete q.sendAttempt;q.cooldownUntil=Date.now()+10000;write(q);filledId=null;sendError='';renderedSig='';
         }
         function skipCurrent() {
@@ -854,7 +937,7 @@
           }
         }
         window.addEventListener('hashchange',tick);
-        try{importSentQueue();}catch(_){}
+        try{importSentQueue();blReclaimMessageStorage();}catch(_){}
         document.addEventListener('black-ledger-workspace-updated',function(){renderedSig='';render();});
         document.addEventListener('black-ledger-inline-invitation',async function () {
           try {
