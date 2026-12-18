@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.48
+// @version      1.9.49
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -3652,13 +3652,15 @@
     let remaining=slots.map(slot=>anchors.has(String(slot.crimeId))?{...slot,planningStartAt:anchors.get(String(slot.crimeId))}:slot);
     while(remaining.length){
       const adjusted=remaining.filter(slot=>!slot.startable || !prefs.maxOpeningStages || (counts.get(String(slot.crimeId))||0)<prefs.maxOpeningStages).map(slot=>({...slot,stallAt:Number.isFinite(slot.stallAt)?plannerStagedDeadline(slot,counts.get(String(slot.crimeId))||0,prefs.asOf):slot.stallAt}));
-      const batch=plannerAssign(members.filter(m=>!used.has(String(m.id))),adjusted,prefs,readiness);
+      const withinWindow=slot=>!Number.isFinite(prefs.latestStageAt) || slot.startable || plannerStagedDeadline(slot,0,prefs.asOf)<=prefs.latestStageAt;
+      const batch=plannerAssign(members.filter(m=>!used.has(String(m.id))),adjusted.filter(withinWindow),prefs,readiness);
       if(!batch.size)break;
       const keys=new Set();
       for(const [id,fit] of [...batch].sort((a,b)=>(readiness.get(a[0]) || prefs.asOf)-(readiness.get(b[0]) || prefs.asOf) || a[0].localeCompare(b[0]))){
         const original=remaining.find(s=>s.key===fit.key);
         if(original.startable && prefs.maxOpeningStages && (counts.get(String(fit.crimeId))||0)>=prefs.maxOpeningStages)continue;
         const stageAt=plannerStagedDeadline(original,counts.get(String(fit.crimeId))||0,prefs.asOf);
+        if(!original.startable && Number.isFinite(prefs.latestStageAt) && stageAt>prefs.latestStageAt)continue;
         if(readiness.has(id) && Number.isFinite(prefs.maxQueueWaitHours) && (!Number.isFinite(stageAt) || stageAt-readiness.get(id)>prefs.maxQueueWaitHours*3600000))continue;
         result.set(id,{...fit,stallAt:original.stallAt,joinByAt:plannerStagedDeadline(original,counts.get(String(fit.crimeId))||0,prefs.asOf),conditionalPlanning:true,queueWaitHours:Math.max(0,(plannerStagedDeadline(original,counts.get(String(fit.crimeId))||0,prefs.asOf)-(readiness.get(id) || prefs.asOf))/3600000)});
         used.add(id);keys.add(fit.key);counts.set(String(fit.crimeId),(counts.get(String(fit.crimeId))||0)+1);
@@ -4606,7 +4608,7 @@
         for(const id of crew.ids)result.spawnProtected.add(String(id));
     }
     const candidates=idle.filter(member=>!result.spawnProtected.has(String(member.id)));
-    const matched=plannerAssignStaged(candidates,slots,{...prefs,capabilityFirst:true,maxOpeningStages:prefs.l8PlacementPriority?2:0},new Map(),committed);
+    const matched=plannerAssignStaged(candidates,slots,{...prefs,capabilityFirst:true,maxOpeningStages:prefs.l8PlacementPriority?2:0,latestStageAt:prefs.l8PlacementPriority?prefs.asOf+48*3600000:undefined},new Map(),committed);
     const crime=highCrimes.find(row=>String(row.id)===destination);
     const actual=crime?.slots?.filter(slot=>slot.user?.id).length || 0;
     const initial=[...committed.values()].filter(fit=>String(fit.crimeId)===destination).length;
@@ -4691,18 +4693,19 @@
       const freeNow=eligible.filter(m=>!mailedHeld.has(String(m.id))),freeSoon=upcoming.filter(m=>!mailedHeld.has(String(m.id)));
       // Existing crew gaps take priority over starting empty OCs.
       const promised=new Map([...mailed.now,...mailed.next]);
-      // Reserve scarce qualifying current members for the single L8 before
-      // lower-level urgency, queue windows or speculative parallel starts.
-      // Actual occupancy and mailed commitments remain fixed.
+      const urgentSlots=freeSlots.filter(slot=>!slot.opening || !slot.startable);
+      // Cover the next running L7 stage due within a day before reserving L8 joiners.
+      const urgentL7=plannerConveyorAssign(freeNow,urgentSlots.filter(slot=>slot.level===7 && !slot.opening &&
+        plannerStagedDeadline(slot,0,asOf)<=asOf+24*3600000),prefs,new Map(),promised);
+      for(const [id,fit] of urgentL7)urgentL7.set(id,{...fit,assignmentPriority:1});
       const l8Priority=plannerIdleL8Fallback(state,{
-        now:mailed.now,next:mailed.next,coverageReservations:new Map(),
+        now:new Map([...mailed.now,...urgentL7]),next:mailed.next,coverageReservations:new Map(),
         available:freeNow,upcoming:freeSoon,mailedHeld,active,defs,protectedHigh
       },{...prefs,l8PlacementPriority:true});
-      const l8Prior=new Map([...promised,...l8Priority.placements]);
-      const urgentSlots=freeSlots.filter(slot=>!slot.opening || !slot.startable);
-      const urgent=plannerConveyorAssign(freeNow.filter(member=>!l8Prior.has(String(member.id))),urgentSlots,prefs,new Map(),l8Prior);
+      const l8Prior=new Map([...promised,...urgentL7,...l8Priority.placements]);
+      const urgent=plannerConveyorAssign(freeNow,urgentSlots,prefs,new Map(),l8Prior);
       for(const [id,fit] of urgent)urgent.set(id,{...fit,assignmentPriority:1});
-      const existingNow=new Map([...l8Priority.placements,...urgent]);
+      const existingNow=new Map([...urgentL7,...l8Priority.placements,...urgent]);
       // Match successive stages within 48h in rounds across OCs. Each planned
       // join adds one stage, so the fifth person is never queued five days away.
       while(true){
@@ -6171,7 +6174,7 @@
         ${fit.idleCprShortfall?`<div class="blom-placement-note">Last-resort CPR allowance · ${formatCpr(fit.cpr)}% observed · ${fit.idleCprShortfall} point(s) below the ${fit.target}% target.</div>`:''}
         ${fit.rebalancedExisting?`<div class="blom-placement-note">Unsent recommendations rebalanced to give a qualifying free member work. Sent invitations and actual occupants are preserved.</div>`:''}
         ${fit.idleExistingFallback?`<div class="blom-placement-note">Last-resort existing OC placement: no supported spendable new start is reserved for this member. Join this qualifying role now; the queue may exceed 48 hours. Estimated stage wait: ${Number.isFinite(fit.queueWaitHours)?fit.queueWaitHours.toFixed(1)+' hours':'unknown'}. Timing depends on earlier joins; rescan after joining.</div>`:''}
-        ${fit.l8PlacementPriority?`<div class="blom-placement-note">Priority L8 placement: qualifying members are reserved before lower-level work and new starts. Estimated planning queue wait: ${Number.isFinite(fit.queueWaitHours)?fit.queueWaitHours.toFixed(1)+' hours':'check the OC timer'}.</div>`:''}
+        ${fit.l8PlacementPriority?`<div class="blom-placement-note">Priority L8 placement after urgent L7 coverage. Estimated planning queue wait: ${Number.isFinite(fit.queueWaitHours)?fit.queueWaitHours.toFixed(1)+' hours':'check the OC timer'}.</div>`:''}
         ${fit.idleL8Fallback?`<div class="blom-placement-note">Last-resort L8 placement: no supported spendable new start was reserved for this member. Estimated planning queue wait: ${Number.isFinite(fit.queueWaitHours)?fit.queueWaitHours.toFixed(1)+' hours':'unknown; check the OC timer'}. This intentionally uses a later L8 role instead of leaving the member idle.</div>`:''}
         ${fit.itemId?`<div class="blom-placement-note blom-item-warning">Check required item #${escapeHtml(fit.itemId)}</div>`:''}`;
     }
