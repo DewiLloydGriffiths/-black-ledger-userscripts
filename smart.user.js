@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Smart Role Targets
 // @namespace    https://www.torn.com/
-// @version      3.1.25
+// @version      3.1.26
 // @description  OC role guidance and opt-out CPR sharing on OC pages, plus personal OC flight protection on the travel page.
 // @author       Bendigeidfran
 // @match        https://www.torn.com/factions.php*
@@ -672,6 +672,7 @@ OC LEVELS
 
     "Snow Blind": 4,
     "Plucking the Lotus Petal": 4,
+    "Earn Your Stripes": 4,
     "Stage Fright": 4,
 
     "Guardian Angels": 5,
@@ -775,6 +776,12 @@ ROLE WEIGHTS
       Imitator: 34.56895649,
       Muscle1: 8.512932288,
       Muscle2: 8.512771845,
+    },
+    "Earn Your Stripes": {
+      CatBurglar: 26.8,
+      Picklock: 10.1,
+      Muscle: 25.6,
+      Hunter: 37.6,
     },
     "Plucking the Lotus Petal": {
       Robber1: 14.027682053942709,
@@ -1227,7 +1234,7 @@ TARGET MODEL
     }
     const policy = JSON.stringify({
       schema_version: 1,
-      collector_version: "3.1.25",
+      collector_version: "3.1.26",
       offset: getStrictnessOffset(),
       bases: { low: 67, middle: 67, high: 67 },
       lowMax: 5,
@@ -2440,7 +2447,7 @@ SYNC OUTBOX
       observation.client_observation_id = createObservationId();
     }
 
-    observation.collector_version = "3.1.25";
+    observation.collector_version = "3.1.26";
     queue[key] = observation;
 
     trimSyncQueue(queue);
@@ -2576,14 +2583,14 @@ Upload queued CPR observations to the shared faction backend.
     if (!sharingControlReady()) return 'The CPR sharing control is not ready yet. Wait for the OC page to finish loading and retry.';
     const viewer = String(getViewerId() || '');
     if (!/^[1-9]\d*$/.test(viewer)) return 'Waiting for your Torn player ID.';
-    const key = 'black-ledger-script-presence-v1:' + viewer + ':3.1.25';
+    const key = 'black-ledger-script-presence-v1:' + viewer + ':3.1.26';
     const last = Number(GM_getValue(key, 0));
     if (!force && ((last <= Date.now() && Date.now() - last < 15 * 60 * 1000) || Date.now() - presenceAttempt < 60000)) return 'Check-in already sent recently; automatic check-ins run every fifteen minutes.';
     presenceBusy = true; presenceAttempt = Date.now();
     try {
-      await scriptPresenceRequest('PUT', {faction_id:50888, user_id:viewer, script_version:'3.1.25'});
+      await scriptPresenceRequest('PUT', {faction_id:50888, user_id:viewer, script_version:'3.1.26'});
       GM_setValue(key, Date.now());
-      return 'Check-in confirmed for Torn ID ' + viewer + ' using Smart Role Targets 3.1.25. Refresh script activity in the Manager.';
+      return 'Check-in confirmed for Torn ID ' + viewer + ' using Smart Role Targets 3.1.26. Refresh script activity in the Manager.';
     } catch (error) { return error.message || 'Check-in failed. It will retry automatically.'; }
     finally { presenceBusy = false; }
   }

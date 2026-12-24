@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.49
+// @version      1.9.50
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -1540,6 +1540,15 @@
       "Imitator": 34.56895649,
       "Muscle1": 8.512932288,
       "Muscle2": 8.512771845
+    }
+  },
+  "Earn Your Stripes": {
+    "level": 4,
+    "roles": {
+      "CatBurglar": 26.8,
+      "Picklock": 10.1,
+      "Muscle": 25.6,
+      "Hunter": 37.6
     }
   },
   "Plucking the Lotus Petal": {
