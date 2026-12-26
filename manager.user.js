@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.50
+// @version      1.9.51
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -1047,7 +1047,7 @@
       const fresh=await collectFreshPlannerPage();
       const prefs=preferences || current.snapshot?.snapshot.prefs || readJSON(PLANNER_PREFS,{});
       fresh.prefs={levels:plannerSelectedLevels(prefs).sort((a,b)=>a-b),includeStale:prefs.includeStale===true,spawnBudget:applyLiveScopeBudget(prefs,fresh.crimes)};
-      fresh.weights=current.snapshot?.snapshot.weights || plannerWeights();fresh.targetPolicy=current.snapshot?.snapshot.targetPolicy || mainTargetPolicy();
+      fresh.weights=plannerLearnCrimeDefinitions(current.snapshot?.snapshot.weights || plannerWeights(),fresh.crimes);fresh.targetPolicy=current.snapshot?.snapshot.targetPolicy || mainTargetPolicy();
       const result=await sharedPlannerRequest('PUT',{base_revision:Number(current.snapshot?.revision || 0),snapshot:fresh});
       blStorageSet(PLANNER_PREFS,JSON.stringify({...readJSON(PLANNER_PREFS,{}),pendingScan:false}));
       acceptSharedPlanner(result.snapshot);
@@ -3016,6 +3016,58 @@
     return weights;
   }
 
+  function plannerLearnCrimeDefinitions(previous, crimes) {
+    const definitions = new Map(Object.entries(previous));
+    const names = new Map([...definitions.keys()].map(name => [normalize(name), name]));
+    const known = new Map(Object.entries(PLANNER_OC_DEFS).map(([name, definition]) => [normalize(name), definition]));
+    for (const crime of crimes) {
+      const key = normalize(crime.name);
+      if (!key) continue;
+      const name = names.get(key) || crime.name;
+      const existing = definitions.get(name);
+      if (!existing && definitions.size >= 100) continue;
+      const builtIn = known.get(key);
+      if (builtIn) {
+        if (!existing) definitions.set(name, builtIn);
+        continue;
+      }
+      const positions = crime.slots.map(slot => slot.position);
+      const counts = new Map(), occurrences = new Map();
+      for (const position of positions) {
+        const role = normalize(position);
+        counts.set(role, (counts.get(role) || 0) + 1);
+      }
+      const roles = positions.map(position => {
+        const role = normalize(position);
+        const occurrence = (occurrences.get(role) || 0) + 1;
+        occurrences.set(role, occurrence);
+        return counts.get(role) > 1 ? position + occurrence : position;
+      });
+      const roleKeys = roles.map(normalize);
+      // Match the shared snapshot's limits and require distinct role keys.
+      if (roles.some(role => role.length > 80) || roleKeys.includes('') ||
+          new Set(roleKeys).size !== roles.length) continue;
+      const unchanged = existing?.level === crime.difficulty &&
+        JSON.stringify(Object.keys(existing.roles).map(normalize)) === JSON.stringify(roleKeys);
+      if (unchanged) continue;
+      // Equal neutral weights select the standard CPR target.
+      definitions.set(name, {level: crime.difficulty, roles: Object.fromEntries(roles.map(role => [role, 0]))});
+      names.set(key, name);
+    }
+    const published = readJSON('black-ledger-role-weights-v1', null);
+    if (published?.schema_version === 1) for (const [name, definition] of definitions) {
+      const key = normalize(name);
+      if (known.has(key)) continue;
+      const roles = Object.keys(definition.roles);
+      const values = roles.map(role => published.weights?.[key]?.[normalize(role)]);
+      // Partial weights cannot establish relative targets for the layout.
+      if (values.every(value => Number.isFinite(value) && value >= 0 && value <= 100)) {
+        definitions.set(name, {...definition, roles: Object.fromEntries(roles.map((role, index) => [role, values[index]]))});
+      }
+    }
+    return Object.fromEntries(definitions);
+  }
+
   function plannerDefinition(name, defs) {
     return Object.entries(defs).find(([n]) => normalize(n) === normalize(name))?.[1] || null;
   }
@@ -3125,7 +3177,7 @@
         const base = normalize(slot.position);
         occurrence[base] = (occurrence[base] || 0) + 1;
         const label = slot.position_info?.label;
-        const labelKey = label && def && Object.keys(def.roles).find(r => normalize(r) === normalize(label));
+        const labelKey = label && def && (counts[base] === 1 || normalize(label) !== base) && Object.keys(def.roles).find(r => normalize(r) === normalize(label));
         const role = labelKey || (counts[base] > 1 ? `${slot.position}${occurrence[base]}` : slot.position);
         const person = slot.user?.id;
         if (person) occupied.add(String(person));
