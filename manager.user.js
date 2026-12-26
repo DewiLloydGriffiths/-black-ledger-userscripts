@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.51
+// @version      1.9.52
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -3272,25 +3272,32 @@
       const roles=draw.supported.flatMap(outcome=>outcome.daily.schedule.filter(row=>String(row.id)===id).map(row=>outcome.crime+' / '+prettyRole(row.fit.role)+' ('+(row.fit.kind==='Estimated'?'provisional ~':'')+row.fit.cpr+'% CPR)'));
       return {kind:'new-start',text:'Optional '+plannerSpawnLabel(draw)+' draw: '+roles.join('; ')+'. If you accept the unsupported outcomes, spawn one and scan the actual OC before offering roles.'};
     }
+    const commitments=new Map([...plan.now,...plan.next,...(plan.coverageReservations || [])]);
+    const owners=new Map([...commitments].map(([memberId,fit])=>[fit.key,memberId]));
+    const names=new Map([...(plan.available || []),...(plan.upcoming || [])].map(row=>[String(row.id),row.name || String(row.id)]));
+    const fits=(plan.active.open || []).map(slot=>plannerFit(id,slot,prefs) ||
+      plannerFit(id,slot,{...prefs,includeStale:false,idleCprFallback:true})).filter(Boolean);
+    if(fits.length){
+      const details=fits.map(fit=>{
+        const owner=owners.get(fit.key);
+        const earlier=[...commitments.values()].filter(row=>String(row.crimeId)===String(fit.crimeId)).length;
+        const stageAt=plannerStagedDeadline(fit,earlier,prefs.asOf);
+        let reason;
+        if(owner)reason=(names.get(owner) || owner)+' ('+(plan.mailedHeld?.has(owner)?'sent invitation':plan.next.has(owner)?'forecast':'current reservation')+')';
+        else if(fit.openingUnsupported)reason=fit.openingHoldReason || 'Needs a distinct timely starter/follower pair';
+        else if(fit.opening)reason='Check starter/follower commitments and stage timing';
+        else if(!Number.isFinite(stageAt))reason='Next join time could not be verified';
+        else if(stageAt>=fit.expiresAt && (Number.isFinite(fit.stallAt) || fit.expiresAt<=prefs.asOf))reason='The next stage reaches or exceeds the vacancy expiry';
+        else reason='No offer selected; review timing and existing commitments';
+        return fit.crime+' #'+fit.crimeId+' / '+prettyRole(fit.role)+' ('+fit.cpr+'% / '+fit.target+'% target) — '+reason;
+      });
+      return {kind:'next-review',text:'Existing role review. '+details.join('; ')+'.'};
+    }
     const personal=assessment.personalStarts?.get(id)?.[0];
     if(personal){
       const roles=personal.outcomes.flatMap(outcome=>outcome.fits.map(fit=>'L'+fit.level+' '+outcome.crime+' — '+prettyRole(fit.role)+' ('+(fit.kind==='Estimated'?'provisional ~':'')+fit.cpr+' CPR / '+fit.target+'% target; '+fit.kind+(fit.stale?', stale':'')+')'));
       return {kind:'needs-review',text:'New-start assessment: '+roles.join('; ')+'. '+personal.reason+' These alternatives use the same spare pool.'+(personal.allowed?' Review Scope and the shared crew plan before spawning one and scanning its actual roles.':' Recheck this bracket after the staffing or Scope hold clears.')};
     }
-    const fits=(plan.active.open || []).filter(slot=>plannerFit(id,slot,prefs));
-    const used=new Set([...plan.now.values(),...plan.next.values()].map(fit=>fit.key));
-    if(fits.some(slot=>!slot.openingUnsupported && !used.has(slot.key)))return {kind:'next-review',text:'Qualifying role evidence exists, but this role is held by opening support or unresolved timing checks. Review the OC timer and starter/follower support, then rescan.'};
-    if(fits.some(slot=>!slot.openingUnsupported)){
-      const names=new Map([...(plan.available || []),...(plan.upcoming || [])].map(member=>[String(member.id),member.name || String(member.id)]));
-      const owners=fits.filter(slot=>!slot.openingUnsupported).map(slot=>{
-        const entry=[...plan.now,...plan.next].find(([,fit])=>fit.key===slot.key);
-        if(!entry)return null;const [owner]=entry;
-        return prettyRole(slot.role)+' → '+(names.get(String(owner)) || String(owner))+' ('+(plan.mailedHeld?.has(String(owner))?'sent invitation':plan.next.has(String(owner))?'unsent forecast':'current recommendation')+')';
-      }).filter(Boolean);
-      return {kind:'next-review',text:'Qualifying roles are allocated: '+owners.join('; ')+'. No qualifying rearrangement was found without displacing a sent invitation, breaking staffing support or leaving another free member idle. Review another suitable vacancy or supported start.'};
-    }
-    const held=fits.find(slot=>!used.has(slot.key) && slot.openingUnsupported);
-    if(held)return {kind:'held',text:held.openingHoldReason || 'A suitable role exists, but this empty OC lacks a distinct timely follower. Review the starter/follower pair.'};
     if(plannerLevelFloor(id,prefs).highest>=7 && plan.idleL8Fallback?.issues.has(id))return {kind:'needs-fit',text:plan.idleL8Fallback.issues.get(id)};
     if(assessment.needed.fulfilled)return {kind:'needs-review',text:'The previous spawn request is accounted for. Review the actual new OCs and scan after joins; another new start is not currently requested for this pool.'};
     if(assessment.needed.highEndHold && plannerLevelFloor(id,prefs).highest>=8)return {kind:'needs-fit',text:'L8 capacity is already in use. No qualifying existing L7/L8 role was found for this member under current CPR and level settings. Review missing role CPR or a suitable existing L7 opening; another random L7–8 spawn can create a second L8.'};
@@ -3308,6 +3315,7 @@
         return {member,priority,kind:'assigned',text:(priority===4?(fit.idleCprShortfall?'Last-resort near-target OC placement':fit.idleExistingFallback?'Last-resort existing OC placement':'Last-resort L8 placement'):priority===3?'Start an existing OC':priority===2?'Cover an existing stage within 48 hours':'Cover an urgent existing gap')+': '+fit.crime+' — '+prettyRole(fit.role)+'. Review and join the assigned role.'};
       }
       if(plan.mailedHeld?.has(id))return {member,priority:5,kind:'manager-action',text:'Manager action required: review the outstanding invitation for this member before issuing a different assignment.'};
+      if(member.ocEligible===false)return {member,priority:5,kind:'manager-action',text:'Manager action required: the scan marks this member ineligible for OC placement.'};
       if(member.status?.state && member.status.state!=='Okay')return {member,priority:5,kind:'manager-action',text:'Manager action required: member is currently '+member.status.state+'. Resolve availability and rescan before assigning a role.'};
       const action=plannerSpareAction(member,plan,assessment,prefs);
       return {member,priority:action.kind==='new-start'?3:5,kind:action.kind==='new-start'?'new-start':'manager-action',text:(action.kind==='new-start'?'':'Manager action required: ')+action.text};
@@ -3632,7 +3640,7 @@
     const idleCprShortfall=(prefs.idleCprFallback || honourSentInvitation) && Number(slot.level)<8 &&
       slot.crimeId!=null && !slot.opening && !slot.openingUnsupported && Number.isFinite(slot.stallAt) &&
       observation?.kind==='Observed' && !observation.stale && Number.isFinite(observation.seen) &&
-      shortfall<=2?shortfall:0;
+      shortfall<=(Number(slot.level)===7?3:2)?shortfall:0;
     if (!observation || shortfall && !(l8Shortfall>0 && l8Shortfall<=3) && !idleCprShortfall) return null;
     let levelRescue=false;
     if(!honourSentInvitation){
@@ -10002,7 +10010,7 @@
       const id=String(member.id),observed=plannerObservation(id,slot.crime,slot.role,true),estimated=observed?null:plannerEstimatedRole(id,slot),match=plannerFit(id,slot,prefs);
       return {member_id:id,slot_key:slot.key,target:mainScriptTarget(slot.crime,slot.level,slot.weight,slot.roleCount,slot.role),level_floor:plannerLevelFloor(id,prefs),observed:observed?fit(observed):null,estimated:estimated?fit(estimated):null,eligible:!!match,owner:owners.get(slot.key) || null};
     }));
-    return {format:'black-ledger-planner-diagnostic-v1',manager_version:typeof GM_info!=='undefined'?String(GM_info.script?.version || '1.9.43'):'1.9.43',exported_at:new Date(now).toISOString(),
+    return {format:'black-ledger-planner-diagnostic-v1',manager_version:typeof GM_info!=='undefined'?String(GM_info.script?.version || '1.9.52'):'1.9.52',exported_at:new Date(now).toISOString(),
       snapshot:{...pick(state,['version','complete','shared','revision','scannedAt','scanStartedAt','factionId','viewerId']),
         members:(state.members || []).map(m=>({...pick(m,['id','name','is_in_oc','ocEligible']),status:pick(m.status,['state'])})),
         crimes:(state.crimes || []).map(crime=>({...pick(crime,['id','name','difficulty','status','isExpiring','ready_at','expired_at','pageScan','planningPhase','planningSecondsPerSlot','planningObservedAt']),slots:(crime.slots || []).map(slot=>({...pick(slot,['position','planningPercent','planningState']),position_info:pick(slot.position_info,['label']),user:slot.user===null?null:slot.user?pick(slot.user,['id','name']):undefined,item_requirement:pick(slot.item_requirement,['id'])}))})),
