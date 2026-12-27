@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Smart Role Targets
 // @namespace    https://www.torn.com/
-// @version      3.1.26
+// @version      3.1.27
 // @description  OC role guidance and opt-out CPR sharing on OC pages, plus personal OC flight protection on the travel page.
 // @author       Bendigeidfran
 // @match        https://www.torn.com/factions.php*
@@ -3245,6 +3245,12 @@ PAGE OBSERVER
     if (!element || element.closest?.(`.${BOX_CLASS}`) || element.closest?.(`#${SETTINGS_ID}`)) {
       return false;
     }
+
+    // Manager's inline notes do not change Torn role or CPR data.
+    const managerNotes='.blom-inline-slot,.blom-inline-member-best,.blom-inline-rescue,.blom-inline-completion';
+    if(element.closest?.(managerNotes))return false;
+    const changed=[...(mutation.addedNodes || []),...(mutation.removedNodes || [])];
+    if(changed.length && changed.every(node=>node.matches?.(managerNotes)))return false;
 
     return (
       !!element.closest?.("[data-oc-id]") ||

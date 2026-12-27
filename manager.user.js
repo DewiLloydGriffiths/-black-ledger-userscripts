@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.52
+// @version      1.9.53
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -4068,6 +4068,7 @@
     const roster=blRoster();if(!roster || roster.viewerId!==String(getViewerId() || ''))return;
     const balance=readVisibleScopeBalance();if(balance===null)return;
     const key='black-ledger-scope-bank-v1:'+roster.viewerId+':'+roster.factionId,old=readJSON(key,null);
+    if(old?.balance===balance && Date.now()-old.observedAt<15000)return;
     const delta=old?balance-old.balance:0;
     const events=old?.events || [];
     if(delta)events.push({at:Date.now(),delta,balance});
@@ -4292,7 +4293,8 @@
       return value;
     }
     const roster=blRoster();
-    const sortRows=rows=>[...(rows || [])].sort((a,b)=>JSON.stringify(canonical(a)).localeCompare(JSON.stringify(canonical(b))));
+    const sortRows=rows=>(rows || []).map(row=>({row,key:JSON.stringify(canonical(row))}))
+      .sort((a,b)=>a.key.localeCompare(b.key)).map(({row})=>row);
     return plannerReviewDigest(JSON.stringify(canonical({planningStrategy:'scored-l7-exploration-v32',
       crimes:sortRows((state.crimes || []).map(c=>({id:c.id,name:c.name,difficulty:c.difficulty,status:c.status,isExpiring:c.isExpiring,ready_at:c.ready_at,expired_at:c.expired_at,slots:c.slots}))),
       members:sortRows(state.members),profiles:sortRows(state.profiles),weights:state.weights,targetPolicy:state.targetPolicy,learning:state.learning,
@@ -6097,6 +6099,7 @@
       info.append(summary,card);toolbar.append(button,info);mountInlineDetailBody(info,'blom-scan-details-body');
       const items=document.createElement('button');items.type='button';items.textContent=planningItemsBusy?'Checking items…':'Refresh items';items.setAttribute('aria-description','Refresh Planning items');items.disabled=planningItemsBusy;items.style.cssText='grid-column:1 / -1;min-height:44px;padding:8px';items.onclick=()=>scanPlanningItems({silent:true});toolbar.appendChild(items);}
     const model=scanModel,visited=new Set(),sentBatch={};
+    const assignments=new Map((model?[...model.plan.next,...model.plan.now]:[]).map(entry=>[entry[1].key,entry]));
     if(typeof renderUnassignedMailBadges==='function')renderUnassignedMailBadges(model);
     const previous=plannerInputContext;plannerInputContext=model?.state || null;
     try {
@@ -6123,7 +6126,7 @@
           // Ambiguous repeated role labels cannot safely identify a slot.
           const slot=slots.length===1 && slots[0].slot.user===null?slots[0]:null;
           const key=slot?`${crimeId}:${slot.index}`:null;
-          const assignment=model && key?[...model.plan.now,...model.plan.next].find(([,fit])=>fit.key===key):null;
+          const assignment=assignments.get(key);
           const sent=inlineSentMembers(crimeId,role,sentBatch);
           renderInlineMemberBest(card,model,assignment,sent,defs[name].level);
           const rows=sent.map(r=>{const member=model?.state.members.find(m=>String(m.id)===r.id);const obs=model?sharedPlannerObservation(r.id,name,role,true):null;
@@ -6614,7 +6617,11 @@
 
     setInterval(plannerTimerRefresh, 5000);
     setInterval(pullSharedPlanner,5000);
-    setInterval(()=>{try{captureScopeBank();renderInlineRecruiting();autoPlanningItems();}catch(error){console.warn("[Black Ledger] Inline slots:",error);}},1500);
+    setInterval(()=>{
+      if(!managerPageActive())return;
+      try{captureScopeBank();renderInlineRecruiting();autoPlanningItems();}
+      catch(error){console.warn("[Black Ledger] Inline slots:",error);}
+    },2500);
     window.addEventListener('focus',()=>pullSharedPlanner());
     pullSharedPlanner();
     window.addEventListener('storage', event => { if ([CPR_DATA_KEY, 'black-ledger-cpr-last-seen-v1','black-ledger-cpr-latest-observations-v1','oc_smart_targets_offset_v1','black-ledger-target-policy-v1','black-ledger-role-weights-v1'].includes(event.key)) renderPlannerIfOpen(); });
@@ -10010,7 +10017,7 @@
       const id=String(member.id),observed=plannerObservation(id,slot.crime,slot.role,true),estimated=observed?null:plannerEstimatedRole(id,slot),match=plannerFit(id,slot,prefs);
       return {member_id:id,slot_key:slot.key,target:mainScriptTarget(slot.crime,slot.level,slot.weight,slot.roleCount,slot.role),level_floor:plannerLevelFloor(id,prefs),observed:observed?fit(observed):null,estimated:estimated?fit(estimated):null,eligible:!!match,owner:owners.get(slot.key) || null};
     }));
-    return {format:'black-ledger-planner-diagnostic-v1',manager_version:typeof GM_info!=='undefined'?String(GM_info.script?.version || '1.9.52'):'1.9.52',exported_at:new Date(now).toISOString(),
+    return {format:'black-ledger-planner-diagnostic-v1',manager_version:typeof GM_info!=='undefined'?String(GM_info.script?.version || '1.9.53'):'1.9.53',exported_at:new Date(now).toISOString(),
       snapshot:{...pick(state,['version','complete','shared','revision','scannedAt','scanStartedAt','factionId','viewerId']),
         members:(state.members || []).map(m=>({...pick(m,['id','name','is_in_oc','ocEligible']),status:pick(m.status,['state'])})),
         crimes:(state.crimes || []).map(crime=>({...pick(crime,['id','name','difficulty','status','isExpiring','ready_at','expired_at','pageScan','planningPhase','planningSecondsPerSlot','planningObservedAt']),slots:(crime.slots || []).map(slot=>({...pick(slot,['position','planningPercent','planningState']),position_info:pick(slot.position_info,['label']),user:slot.user===null?null:slot.user?pick(slot.user,['id','name']):undefined,item_requirement:pick(slot.item_requirement,['id'])}))})),
@@ -10049,7 +10056,7 @@
         const slot=slots.get(check.slot_key);if(!slot || slot.level<check.level_floor.minimum)continue;
         const evidence=check.observed || check.estimated;
         const owner=check.owner?` · held by ${names.get(check.owner.member_id) || check.owner.member_id} (${check.owner.sent?'sent':check.owner.future?'forecast':'unsent current'})`:'';
-        lines.push(`L${slot.level} ${slot.crime} #${slot.crimeId} / ${slot.role}: ${evidence?evidence.cpr+'% '+evidence.kind:'no usable score/estimate'} / target ${check.target}%${owner}${slot.openingUnsupported?' · opening held':''}`);
+        lines.push(`L${slot.level} ${slot.crime} #${slot.crimeId} / ${slot.role}: ${evidence?evidence.cpr+'% '+evidence.kind:'no usable score/estimate'} / target ${check.target}%${owner}${slot.openingUnsupported?' · opening held':''}${check.eligible?' · passes standard role checks':evidence?.stale?' · stale evidence':''}`);
         if(evidence?.source)lines.push('  '+evidence.source);
       }
     }

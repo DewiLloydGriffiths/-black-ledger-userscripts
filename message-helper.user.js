@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Message Helper
 // @namespace    https://www.torn.com/
-// @version      1.8.35
+// @version      1.8.36
 // @description  Prepare personal OC assignment messages from the Manager draft. Review and send each through Torn.
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
@@ -1109,8 +1109,12 @@
         document.addEventListener('submit',guardFilledMessage,true);
         window.addEventListener('black-ledger-roster-updated',function(){guardFilledMessage();tick();});
         window.addEventListener('storage',function(event){if(event.key==='black-ledger-verified-roster-v1'){guardFilledMessage();tick();}});
+        let pollRunning=false;
         async function tick() {
-          if (!document.body || blSaving) return;
+          if (!document.body || blSaving || pollRunning) return;
+          const mailPage=location.pathname==='/messages.php';
+          if(!mailPage && !document.getElementById('black-ledger-oc-manager-panel'))return;
+          pollRunning=true;
           try {
             const roster=blRoster();
             if (roster && Date.now()-roster.checkedAt<=15*60000) {
@@ -1130,9 +1134,12 @@
             var status = document.getElementById('black-ledger-oc-manager-pm-status');
             if (status) status.textContent = error.message || String(error);
             else if (location.pathname === '/messages.php' && pmRecipient) report(error);
+          } finally {
+            pollRunning=false;
           }
         }
         window.addEventListener('hashchange',tick);
+        window.addEventListener('focus',tick);
         try{importSentQueue();blReclaimMessageStorage();}catch(_){}
         document.addEventListener('black-ledger-workspace-updated',function(){renderedSig='';render();});
         document.addEventListener('black-ledger-inline-invitation',async function () {
