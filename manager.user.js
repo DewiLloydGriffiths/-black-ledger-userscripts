@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.53
+// @version      1.9.54
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -8802,6 +8802,60 @@
     }, 30000);
   }
 
+  // Read-only browser storage report. Do not expose arbitrary key names or values:
+  // third-party keys can contain identifiers, credentials or other private text.
+  function browserStorageReport(store) {
+    const known = {
+      'hf-cached-local-oc-data':'CPR observations',
+      'black-ledger-cpr-latest-observations-v1':'Latest CPR observations',
+      'black-ledger-cpr-sync-queue-v1':'CPR upload queue',
+      'black-ledger-cpr-sync-fingerprints-v1':'CPR sync fingerprints',
+      'black-ledger-cpr-last-seen-v1':'CPR last seen',
+      'black-ledger-cpr-member-names-v1':'CPR member names',
+      'oc_smart_targets_weights_cache_v2':'Downloaded role weights cache',
+      'black-ledger-role-weights-v1':'Shared role weights',
+      'black-ledger-oc-planner-options-v1':'Planner settings',
+      'black-ledger-verified-roster-v1':'Verified roster',
+      'black-ledger-oc-newsletter-draft-v1':'Message draft',
+      'black-ledger-oc-pm-queue-v1':'Message queue'
+    };
+    const families = [
+      [/^black-ledger-planner-snapshot-v1:[1-9]\d*$/, 'Planner snapshot cache'],
+      [/^black-ledger-planning-items-v1:[1-9]\d*:[1-9]\d*$/, 'Planning items cache'],
+      [/^black-ledger-oc-pm-shared-v1:[1-9]\d*:[1-9]\d*$/, 'Sent message history'],
+      [/^black-ledger-workspace-sync-v1:[1-9]\d*:[1-9]\d*(?::conflict)?$/, 'Workspace sync state']
+    ];
+    const rows=[];
+    for (let i=0;i<store.length;i++) {
+      const key=store.key(i);
+      if (key===null) continue;
+      const value=store.getItem(key);
+      if (value===null) continue;
+      const label=known[key] || families.find(([pattern])=>pattern.test(key))?.[1] || 'Other browser entry';
+      rows.push({label,bytes:(key.length+value.length)*2});
+    }
+    rows.sort((a,b)=>b.bytes-a.bytes);
+    return {rows,total:rows.reduce((sum,row)=>sum+row.bytes,0)};
+  }
+  function browserStorageSize(bytes) {
+    if (bytes<1024) return bytes+' B';
+    if (bytes<1024*1024) return (bytes/1024).toFixed(1)+' KiB';
+    return (bytes/(1024*1024)).toFixed(2)+' MiB';
+  }
+  function showBrowserStorageReport(body) {
+    const output=body.querySelector('#blom-storage-report');
+    try {
+      const report=browserStorageReport(localStorage);
+      output.innerHTML='<p><strong>Estimated browser storage: '+browserStorageSize(report.total)+'</strong> across '+report.rows.length+' entries.</p>'+
+        '<p>Sizes use two bytes per character and are estimates. The browser limit and remaining space are not available here. PDA native storage is separate. Unknown entry names are hidden for privacy; entries are not deleted.</p>'+
+        (report.rows.length ? '<ol>'+report.rows.slice(0,30).map(row=>'<li>'+escapeHtml(row.label)+' — '+browserStorageSize(row.bytes)+'</li>').join('')+'</ol>' : '<p>No browser storage entries found.</p>')+
+        (report.rows.length>30?'<p>Showing the 30 largest entries; the total includes all entries.</p>':'');
+    } catch (_) {
+      output.textContent='Browser storage could not be read on this device.';
+    }
+    output.hidden=false;
+  }
+
   function renderData(body) {
 
     const members =
@@ -8893,6 +8947,9 @@
           👥 Roster sync status
         </button>
 
+        <button id="blom-storage-report-button" type="button">Show browser storage report</button>
+        <div id="blom-storage-report" class="blom-storage-report" aria-live="polite" hidden></div>
+
         <button id="blom-cpr-test" type="button">Test TornStats CPR (read-only)</button>
 
         <button
@@ -8961,6 +9018,8 @@
     `;
 
     mountScriptPresence(body);
+
+    body.querySelector('#blom-storage-report-button').addEventListener('click',()=>showBrowserStorageReport(body));
 
     body
       .querySelector(
@@ -11366,6 +11425,13 @@
       #${PANEL_ID} .blom-diagnostic-actions button:focus-visible,#${PANEL_ID} .blom-planner-diagnostic-result textarea:focus-visible{outline:2px solid #ffe39c!important;outline-offset:2px!important}
       #${PANEL_ID} .blom-diagnostic-actions button:disabled{color:#d3dde5!important;-webkit-text-fill-color:#d3dde5!important;background:#374b59!important;border-color:#708694!important;opacity:1!important}
       #${PANEL_ID} .blom-planner-diagnostic-result textarea{display:block!important;box-sizing:border-box!important;width:100%!important;max-width:100%!important;min-height:180px!important;padding:9px!important;background:#101d25!important;color:#eef7ff!important;-webkit-text-fill-color:#eef7ff!important;border:1px solid #6b8a9d!important;white-space:pre-wrap!important;font:12px/1.5 monospace!important}
+      #${PANEL_ID} #blom-storage-report-button{color:#eef7ff!important;-webkit-text-fill-color:#eef7ff!important;background:#245b7c!important;border:1px solid #67b7e4!important;min-height:44px!important;white-space:normal!important}
+      #${PANEL_ID} #blom-storage-report-button:hover{background:#307395!important}
+      #${PANEL_ID} #blom-storage-report-button:focus-visible{outline:2px solid #ffe39c!important;outline-offset:2px!important}
+      #${PANEL_ID} #blom-storage-report-button:disabled{color:#d3dde5!important;-webkit-text-fill-color:#d3dde5!important;background:#374b59!important;border-color:#708694!important;opacity:1!important}
+      #${PANEL_ID} .blom-storage-report[hidden]{display:none!important}
+      #${PANEL_ID} .blom-storage-report:not([hidden]){display:block!important;box-sizing:border-box!important;width:100%!important;padding:12px!important;color:#eef7ff!important;-webkit-text-fill-color:#eef7ff!important;background:#1d2c35!important;border:1px solid #67b7e4!important;border-radius:8px!important;overflow-wrap:anywhere!important}
+      #${PANEL_ID} .blom-storage-report p,#${PANEL_ID} .blom-storage-report strong,#${PANEL_ID} .blom-storage-report li{color:#eef7ff!important;-webkit-text-fill-color:#eef7ff!important}
       #${PANEL_ID} #blom-export-planner{color:#eef7ff!important;-webkit-text-fill-color:#eef7ff!important;background:#245b7c!important;border:1px solid #67b7e4!important;min-height:44px!important;white-space:normal!important;overflow-wrap:anywhere!important}
       #${PANEL_ID} #blom-export-planner:hover{background:#307395!important}
       #${PANEL_ID} #blom-export-planner:focus-visible{outline:2px solid #ffe39c!important;outline-offset:2px!important}
