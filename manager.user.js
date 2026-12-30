@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.57
+// @version      1.9.58
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -31,12 +31,16 @@
   // planner or sync reads, then serialize and verify writes before cleanup.
   const blPda = typeof PDA_storage !== 'undefined' ? PDA_storage : window.PDA_storage;
   const blMailCache = new Map();
+  const blSharedNativeCache = new Map();
+  let blSharedNativeReady=false, blSharedNativeWrites=Promise.resolve();
   let blMailFailure=null, blMailWrites=Promise.resolve();
   if (blPda) {
     try {
       const all=await blPda.loadAll();
       for (const [slot,raw] of Object.entries(all))
         if (slot.startsWith('bl-native-mail-v1:')) blMailCache.set(slot,raw);
+        else if (slot.startsWith('bl-native-shared-cpr-v1:') && typeof raw==='string') blSharedNativeCache.set(slot,raw);
+      blSharedNativeReady=true;
     } catch (_) { blMailFailure=new Error('Cannot read PDA mail storage. Reload before using OC messages.'); }
   }
   function blPdaWrite(slot,next,cleanup) {
@@ -1778,16 +1782,85 @@
   const SHARED_CACHE_KEY='black-ledger-manager-shared-cache-v1';
   const SHARED_REFRESH_MS=5*60000;
   const SHARED_EXPORT_URL='https://shcecvzxdknpulytekcl.supabase.co/functions/v1/black-ledger-export';
-  let sharedBusy=false, sharedError='', sharedCache=null, sharedLastAttempt=0;
+  let sharedBusy=false, sharedError='', sharedCache=null, sharedLastAttempt=0, sharedStorageWarning='';
   function sharedViewer() {return String(getViewerId() || '');}
   function sharedToken() {return String(GM_getValue(`${SHARED_TOKEN_KEY}:${sharedViewer()}`,'')).trim();}
   let sharedFilterMemo=null;
+  const sharedMigrationPending=new Set(), sharedMigrationAttempt=new Map();
+  // The downloaded CPR profile cache is replaceable but may be needed offline.
+  // On PDA, migrate only after native write and exact read-back are verified.
+  function sharedNativeKey(viewer) { return 'bl-native-shared-cpr-v1:'+viewer; }
+  function readSharedCacheUnfiltered(viewer) {
+    let native=null,legacy=null;
+    try { const raw=blSharedNativeCache.get(sharedNativeKey(viewer));if(raw)native=JSON.parse(raw); } catch (_) {}
+    try { legacy=GM_getValue(`${SHARED_CACHE_KEY}:${viewer}`,null); } catch (_) {}
+    const valid=value=>value && typeof value==='object' && value.viewerId===viewer && Number.isFinite(value.fetchedAt) && value.index && typeof value.index==='object' && !Array.isArray(value.index);
+    if(!valid(native))native=null;if(!valid(legacy))legacy=null;
+    return native && (!legacy || Number(native.fetchedAt)>=Number(legacy.fetchedAt)) ? native : legacy;
+  }
+  function persistSharedCache(viewer,value,roster=null,reset=false) {
+    if(!blSharedNativeReady) { GM_setValue(`${SHARED_CACHE_KEY}:${viewer}`,value);return null; }
+    const slot=sharedNativeKey(viewer),legacyKey=`${SHARED_CACHE_KEY}:${viewer}`;
+    let legacyBefore=null,legacyValue=null;try{legacyBefore=localStorage.getItem(legacyKey);legacyValue=GM_getValue(legacyKey,null);}catch(_){}
+    // Serialise writes in this tab so a later roster cleanup cannot be undone by an earlier refresh.
+    const operation=blSharedNativeWrites.catch(()=>{}).then(async()=>{
+      let previous=null;
+      const stored=await blPda.get(slot,null);
+      if(stored!==null) {
+        try{previous=JSON.parse(stored);}catch(_){throw new Error('Native shared CPR cache is unreadable. Previous browser cache was kept.');}
+      }
+      let candidate=!reset && previous?.viewerId===viewer && Number.isFinite(previous.fetchedAt) && previous.index && typeof previous.index==='object' && !Array.isArray(previous.index) && previous.fetchedAt>value.fetchedAt ? previous : value;
+      if(roster) {const index=blFilterMap(candidate.index,roster);candidate={...candidate,index,count:Object.keys(index).length};}
+      const raw=JSON.stringify(candidate);
+      await blPda.set(slot,raw);
+      if(await blPda.get(slot,null)!==raw)throw new Error('Native shared CPR cache verification failed. Previous browser cache was kept.');
+      blSharedNativeCache.set(slot,raw);
+      try {
+        if(legacyBefore!==null && legacyValue?.viewerId===viewer && Number(legacyValue.fetchedAt)<=Number(candidate.fetchedAt) && localStorage.getItem(legacyKey)===legacyBefore) localStorage.removeItem(legacyKey);
+      } catch (_) {} // A failed cleanup is safe: the old browser copy remains.
+      return candidate;
+    });
+    blSharedNativeWrites=operation;return operation;
+  }
+  function clearSharedCache(viewer) {
+    const legacyKey=`${SHARED_CACHE_KEY}:${viewer}`;
+    if(!blSharedNativeReady){GM_setValue(legacyKey,null);return null;}
+    const slot=sharedNativeKey(viewer);
+    let legacyBefore=null;try{legacyBefore=localStorage.getItem(legacyKey);}catch(_){}
+    const operation=blSharedNativeWrites.catch(()=>{}).then(async()=>{
+      await blPda.delete(slot);
+      if(await blPda.get(slot,null)!==null)throw new Error('Native shared CPR cache could not be cleared.');
+      blSharedNativeCache.delete(slot);
+      if(legacyBefore!==null && localStorage.getItem(legacyKey)===legacyBefore) localStorage.removeItem(legacyKey);
+    });
+    blSharedNativeWrites=operation;return operation;
+  }
+  function migrateLegacySharedCache(viewer,cache,roster) {
+    if(!blSharedNativeReady) {
+      if(blPda || window.flutter_inappwebview || window.__PDA_platformReadyPromise)sharedStorageWarning='PDA native storage is unavailable; the browser cache was kept.';
+      return;
+    }
+    if(sharedMigrationPending.has(viewer))return;
+    const last=sharedMigrationAttempt.get(viewer) || 0;
+    if(Date.now()-last<300000)return;
+    try{if(localStorage.getItem(`${SHARED_CACHE_KEY}:${viewer}`)===null)return;}catch(_){return;}
+    sharedMigrationAttempt.set(viewer,Date.now());sharedMigrationPending.add(viewer);
+    const original=cache;
+    let pending;
+    try{pending=persistSharedCache(viewer,cache,roster===false?null:roster);}catch(_){sharedMigrationPending.delete(viewer);sharedStorageWarning='Could not move the shared CPR cache to PDA storage; the browser copy was kept.';return;}
+    Promise.resolve(pending).then(saved=>{
+      if(sharedCache===original && sharedViewer()===viewer && saved)sharedCache=saved;
+      sharedStorageWarning='';
+    }).catch(()=>{sharedStorageWarning='Could not move the shared CPR cache to PDA storage; the browser copy was kept.';})
+      .finally(()=>sharedMigrationPending.delete(viewer));
+  }
   function currentSharedCache() {
     const viewer=sharedViewer();
     if(!viewer) return null;
-    if(sharedCache?.viewerId!==viewer) sharedCache=GM_getValue(`${SHARED_CACHE_KEY}:${viewer}`,null);
+    if(sharedCache?.viewerId!==viewer) sharedCache=readSharedCacheUnfiltered(viewer);
     if(sharedCache?.viewerId!==viewer) return null;
     const roster=blRoster();
+    migrateLegacySharedCache(viewer,sharedCache,roster);
     if(sharedFilterMemo?.cache===sharedCache && sharedFilterMemo.index===sharedCache.index &&
        sharedFilterMemo.roster===roster) return sharedFilterMemo.value;
     const index=roster===null ? sharedCache.index : blFilterMap(sharedCache.index,roster || {memberIds:[]});
@@ -2177,7 +2250,12 @@
       }
       if(viewer!==sharedViewer() || token!==sharedToken()) throw new Error('Account or access code changed during refresh.');
       const next={viewerId:viewer,index,fetchedAt:Date.now(),exportedAt:data.exported_at,count:data.count,transport:response.transport};
-      GM_setValue(`${SHARED_CACHE_KEY}:${viewer}`,next);sharedCache=next;
+      const activeRoster=blRoster();
+      if(activeRoster===false)throw new Error('Membership verification changed during shared CPR refresh.');
+      const saved=persistSharedCache(viewer,next,activeRoster);
+      const persisted=saved && typeof saved.then==='function' ? await saved : next;
+      if(viewer!==sharedViewer() || token!==sharedToken()) throw new Error('Account or access code changed during refresh.');
+      sharedCache=persisted;
       for(const row of Object.values(index)) if(row.user_name && isValidName(row.user_name))meta.names[String(row.user_id)]=row.user_name;
       saveMeta();return true;
     }catch(error){sharedError=String(error.message || 'Shared CPR connection failed. Previous cache retained.');return false;}
@@ -2187,12 +2265,17 @@
   function configureSharedAccess() {
     showTermsDialog('Shared CPR access',managerDataTerms(),()=>configureSharedAccessInput());
   }
-  function configureSharedAccessInput() {
+  async function configureSharedAccessInput() {
     const token=prompt('Paste your private Black Ledger Manager access code (not a Torn API key). Leave blank to disconnect. Keep this code out of the public script.','');
     if(token===null) return;
     const viewer=sharedViewer();if(!viewer){alert('Open Torn while signed in first.');return;}
     GM_setValue(`${SHARED_TOKEN_KEY}:${viewer}`,token.trim());
-    if(!token.trim()){GM_setValue(`${SHARED_CACHE_KEY}:${viewer}`,null);sharedCache=null;sharedError='Shared CPR disconnected.';renderPlannerIfOpen();return;}
+    if(!token.trim()){
+      sharedCache=null;
+      try{const cleared=clearSharedCache(viewer);if(cleared && typeof cleared.then==='function')await cleared;sharedError='Shared CPR disconnected.';}
+      catch(_){sharedError='Shared CPR disconnected, but this device could not clear its downloaded cache.';}
+      renderPlannerIfOpen();return;
+    }
     sharedCache=null;sharedLastAttempt=0;refreshSharedData(true);
   }
   function sharedStatusText() {
@@ -2201,7 +2284,7 @@
     if(sharedError) return sharedError;
     if(!sharedToken()) return 'Shared CPR disconnected. Configure private access once to receive daily uploads.';
     if(!cache) return 'Shared CPR access configured; no successful download yet.';
-    return `${cache.count} shared crime/role records${cache.transport?' · via '+cache.transport:''} · downloaded ${new Date(cache.fetchedAt).toLocaleString('en-GB', {timeZone:'Europe/London', hour12:false})}${Date.now()-cache.fetchedAt>15*60000?' · download is stale':''}. Observation age is checked separately.`;
+    return `${cache.count} shared crime/role records${cache.transport?' · via '+cache.transport:''} · downloaded ${new Date(cache.fetchedAt).toLocaleString('en-GB', {timeZone:'Europe/London', hour12:false})}${Date.now()-cache.fetchedAt>15*60000?' · download is stale':''}. Observation age is checked separately.${sharedStorageWarning?' '+sharedStorageWarning:''}`;
   }
 
   // Roster Planner is a read-only Manager feature. Its API key is stored only
@@ -2299,17 +2382,44 @@
     try {
       blCleanLocal(r,reset);
       meta=reset?{names:{},seen:{},importedAt:null}:blFilterStore(MANAGER_META_KEY,meta,r);
-      const cache=sharedCache?.viewerId===viewer?sharedCache:GM_getValue(`${SHARED_CACHE_KEY}:${viewer}`,null);
+      const cache=sharedCache?.viewerId===viewer?sharedCache:readSharedCacheUnfiltered(viewer);
       if(cache) {
-        cache.index=reset?{}:blFilterMap(cache.index,r);cache.count=Object.keys(cache.index).length;
-        GM_setValue(`${SHARED_CACHE_KEY}:${viewer}`,cache);sharedCache=cache;
+        // Do not mutate a previously verified copy before its replacement is safe.
+        const index=reset?{}:blFilterMap(cache.index,r);
+        sharedCache={...cache,index,count:Object.keys(index).length};
       }
-      if(reset && old?.viewerId && old.viewerId!==viewer) GM_setValue(`${SHARED_CACHE_KEY}:${old.viewerId}`,null);
+      let savedCache=null;
+      const finish=()=>{
+      const checkpoint=JSON.parse(blStorageGet('black-ledger-verified-roster-v1') || 'null');
+      if(viewer!==blViewer() || JSON.stringify(checkpoint)!==JSON.stringify(r))throw new Error('Account or membership changed during cleanup.');
+      if(savedCache)sharedCache=savedCache;
       recordMemo.clear();plannerObservationMembers=null;
       if(changed){plannerState=null;plannerError='Faction membership changed. Fresh shared scan required before planning or mailing.';}
       plannerPageCrimes.clear();plannerUnassignedCache=null;plannerPendingZeroAt=null;
       r.ready=true;blStorageSet('black-ledger-verified-roster-v1',JSON.stringify(r));
       window.dispatchEvent(new Event('black-ledger-roster-updated'));
+      };
+      let legacyCopyPresent=false;
+      try{legacyCopyPresent=localStorage.getItem(`${SHARED_CACHE_KEY}:${viewer}`)!==null;}catch(_){}
+      const needsSave=!!cache && (!blSharedNativeReady || changed || legacyCopyPresent || !blSharedNativeCache.has(sharedNativeKey(viewer)));
+      const saved=needsSave ? persistSharedCache(viewer,sharedCache,r,reset) : null;
+      if(saved && typeof saved.then==='function')return (async()=>{
+        try {
+          savedCache=await saved;
+          if(reset && old?.viewerId && old.viewerId!==viewer) {
+            const removed=clearSharedCache(old.viewerId);if(removed && typeof removed.then==='function')await removed;
+          }
+          finish();
+        } catch(error) {
+          if(!changed) {sharedError='Native shared CPR cache could not be saved; the existing cache was kept.';finish();return;}
+          throw new Error('Membership cleanup could not finish. Old records are blocked. Retry Verify members & scan page. '+String(error.message || error));
+        }
+      })();
+      if(reset && old?.viewerId && old.viewerId!==viewer) {
+        const removed=clearSharedCache(old.viewerId);
+        if(removed && typeof removed.then==='function')return removed.then(finish).catch(error=>{throw new Error('Membership cleanup could not finish. Old records are blocked. Retry Verify members & scan page. '+String(error.message || error));});
+      }
+      finish();
     } catch(error) {
       throw new Error('Membership cleanup could not finish. Old records are blocked. Retry Verify members & scan page. '+String(error.message || error));
     }
@@ -2350,7 +2460,8 @@
       const finalOwn=await plannerRequest('user/faction',key);
       if(String(finalOwn.faction?.id)!==String(own.faction?.id) || firstIds.join(',')!==finalIds.join(','))
         throw new Error('Faction membership changed during the scan. Retry; no data deleted.');
-      blCommitRoster(viewer,own.faction.id,finalIds);
+      const committed=blCommitRoster(viewer,own.faction.id,finalIds);
+      if(committed && typeof committed.then==='function')await committed;
       plannerState = { factionId: own.faction.id, factionName: own.faction.name,
         members: refreshedRoster.members, crimes:blSafeCrimes(crimes), scannedAt: Date.now(), viewerId: viewer };
     } catch (error) { plannerState = null; plannerError = String(error.message || 'Could not refresh the planner.'); }
@@ -2981,7 +3092,8 @@
       throw new Error('Membership changed during verification. Retry; no data deleted.');
     if(String(GM_getValue(PLANNER_KEY,'')).trim()!==key || String(getViewerId() || '')!==viewer)
       throw new Error('Account or key changed during verification. No data deleted.');
-    commit(viewer,own.faction.id,second);
+    const committed=commit(viewer,own.faction.id,second);
+    if(committed && typeof committed.then==='function')await committed;
     return {viewerId:viewer,factionId:String(own.faction.id),member_ids:second,member_count:second.length,
       members:finalMembers.members.map(m=>({id:String(m.id),name:String(m.name || m.id),position:typeof m.position==='string'?m.position:null})),
       fetched_at:new Date().toISOString(),source:'torn-api'};
@@ -7106,7 +7218,7 @@
       if(done)done();
     };
     GM_xmlhttpRequest({method:'GET',url:`https://www.tornstats.com/api/v2/${encodeURIComponent(key)}/spy/faction/${factionId}`,headers:{Accept:'application/json'},timeout:15000,
-      onload:response=>{try {
+      onload:async response=>{try {
         if(String(GM_getValue(ROSTER_KEY_STORAGE,''))!==String(key) || GM_getValue(ROSTER_TERMS_KEY,null)?.version!==1 || String(getViewerId() || '')!==viewer || String(GM_getValue('black-ledger-tornstats-faction-v1','') || blRoster()?.factionId || '')!==factionId)throw new Error('Account or roster settings changed during the request.');
         let data;
         for(const body of [response.responseText,response.response,response.body]){try{const parsed=typeof body==='string'?JSON.parse(body):body;if(parsed && typeof parsed==='object'){data=parsed;break;}}catch(_) {}}
@@ -7117,7 +7229,8 @@
         const ids=members.map(m=>m.id).sort(),now=new Date().toISOString();
         const snapshot={viewerId:viewer,factionId,member_ids:ids,member_count:ids.length,members,fetched_at:now,source:'tornstats-live-v2'};
         // A validated complete roster also removes departed members from local data and queues.
-        blCommitRoster(viewer,factionId,ids,snapshot.source);
+        const committed=blCommitRoster(viewer,factionId,ids,snapshot.source);
+        if(committed && typeof committed.then==='function')await committed;
         blStorageSet(ROSTER_SNAPSHOT_KEY,JSON.stringify(snapshot));
         recordMemo.clear();plannerObservationMembers=null;
         blStorageSet(ROSTER_LAST_RESULT_KEY,JSON.stringify({ok:true,count:ids.length,endpoint:'v2 spy/faction',at:now}));
@@ -8837,6 +8950,8 @@
       [/^black-ledger-workspace-sync-v1:[1-9]\d*:[1-9]\d*(?::conflict)?$/, 'Workspace sync state']
     ];
     const rows=[], groups=new Map();
+    let utf8=typeof TextEncoder==='function'?new TextEncoder():null;
+    let utf8Total=0;
     for (let i=0;i<store.length;i++) {
       const key=store.key(i);
       if (key===null) continue;
@@ -8846,13 +8961,14 @@
       const meaning=known[key] || families.find(([pattern])=>pattern.test(key))?.[1] || '';
       const label=meaning ? meaning+' ('+keyPattern+')' : keyPattern;
       const bytes=(key.length+value.length)*2;
+      if(utf8)try{utf8Total+=utf8.encode(key).length+utf8.encode(value).length;}catch(_){utf8=null;}
       rows.push({label,keyPattern,bytes});
       const group=groups.get(label) || {label,keyPattern,count:0,bytes:0};
       group.count++;group.bytes+=bytes;groups.set(label,group);
     }
     rows.sort((a,b)=>b.bytes-a.bytes);
     const grouped=[...groups.values()].sort((a,b)=>b.bytes-a.bytes);
-    return {rows,groups:grouped,total:rows.reduce((sum,row)=>sum+row.bytes,0)};
+    return {rows,groups:grouped,total:rows.reduce((sum,row)=>sum+row.bytes,0),utf8Total:utf8?utf8Total:null};
   }
   function browserStorageSize(bytes) {
     if (bytes<1024) return bytes+' B';
@@ -8866,7 +8982,8 @@
       const report=browserStorageReport(localStorage);
       const list=(rows,grouped)=>rows.map(row=>'<li>'+escapeHtml(row.label)+' — '+browserStorageSize(row.bytes)+(grouped?' ('+row.count+' entries)':'')+'</li>').join('');
       output.innerHTML='<p><strong>Estimated browser storage: '+browserStorageSize(report.total)+'</strong> across '+report.rows.length+' entries.</p>'+
-        '<p>Sizes estimate two bytes per character. The browser limit and remaining space are unknown. This report reads only; nothing is deleted or uploaded.</p>'+
+        (report.utf8Total!==null?'<p>UTF-8 size: '+browserStorageSize(report.utf8Total)+' (used by PDA Dev Tools for its display).</p>':'')+
+        '<p>Entry sizes and the first total estimate two bytes per UTF-16 code unit. Browser quota accounting can differ; the limit and remaining space are unknown. Nothing is deleted or uploaded.</p>'+
         '<p>Key names are masked for identifiers and likely secrets. Masking cannot guarantee privacy: review the inventory before sharing. Similar names may be grouped; names do not prove ownership.</p>'+
         '<p><strong>Largest entries</strong></p>'+(report.rows.length?'<ol>'+list(report.rows.slice(0,15),false)+'</ol>':'<p>No browser storage entries found.</p>')+
         '<p><strong>Largest groups by total size</strong></p>'+(report.groups.length?'<ol>'+list(report.groups.slice(0,15),true)+'</ol>':'')+
@@ -8899,7 +9016,7 @@
       const report=browserStorageReport(localStorage);
       // Explicit allowlist: never serialize values or arbitrary storage properties.
       const inventory={schema:'black-ledger-storage-inventory-v1',createdAt:new Date().toISOString(),
-        estimatedTotalBytes:report.total,entryCount:report.rows.length,
+        estimatedTotalBytes:report.total,utf8TotalBytes:report.utf8Total,entryCount:report.rows.length,
         entries:report.rows.map(row=>({name:row.keyPattern,estimatedBytes:row.bytes})),
         groups:report.groups.map(row=>({name:row.keyPattern,count:row.count,estimatedBytes:row.bytes}))};
       const text=JSON.stringify(inventory,null,2),filename='torn-browser-storage-inventory.json';
