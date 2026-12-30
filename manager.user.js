@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.54
+// @version      1.9.55
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -8802,8 +8802,14 @@
     }, 30000);
   }
 
-  // Read-only browser storage report. Do not expose arbitrary key names or values:
-  // third-party keys can contain identifiers, credentials or other private text.
+  // Unknown key fragments are truncated and digits masked; never show stored values.
+  // Pattern grouping is approximate and does not prove who owns a key.
+  function browserStorageKeyPattern(key) {
+    const parts=key.match(/[a-zA-Z]+|[0-9]+/g) || [];
+    const preview=parts.slice(0,8).map(part => /^\d+$/.test(part) ? '#' :
+      (part.length>3 ? part.slice(0,3).toLowerCase()+'…' : part.toLowerCase())).join(' · ');
+    return preview ? preview+(parts.length>8?' · …':'') : '(symbols only)';
+  }
   function browserStorageReport(store) {
     const known = {
       'hf-cached-local-oc-data':'CPR observations',
@@ -8825,35 +8831,52 @@
       [/^black-ledger-oc-pm-shared-v1:[1-9]\d*:[1-9]\d*$/, 'Sent message history'],
       [/^black-ledger-workspace-sync-v1:[1-9]\d*:[1-9]\d*(?::conflict)?$/, 'Workspace sync state']
     ];
-    const rows=[];
+    const rows=[], groups=new Map();
     for (let i=0;i<store.length;i++) {
       const key=store.key(i);
       if (key===null) continue;
       const value=store.getItem(key);
       if (value===null) continue;
-      const label=known[key] || families.find(([pattern])=>pattern.test(key))?.[1] || 'Other browser entry';
-      rows.push({label,bytes:(key.length+value.length)*2});
+      const label=known[key] || families.find(([pattern])=>pattern.test(key))?.[1] || 'Other: '+browserStorageKeyPattern(key);
+      const bytes=(key.length+value.length)*2;
+      rows.push({label,bytes});
+      const group=groups.get(label) || {label,count:0,bytes:0};
+      group.count++;group.bytes+=bytes;groups.set(label,group);
     }
     rows.sort((a,b)=>b.bytes-a.bytes);
-    return {rows,total:rows.reduce((sum,row)=>sum+row.bytes,0)};
+    const grouped=[...groups.values()].sort((a,b)=>b.bytes-a.bytes);
+    return {rows,groups:grouped,total:rows.reduce((sum,row)=>sum+row.bytes,0)};
   }
   function browserStorageSize(bytes) {
     if (bytes<1024) return bytes+' B';
     if (bytes<1024*1024) return (bytes/1024).toFixed(1)+' KiB';
     return (bytes/(1024*1024)).toFixed(2)+' MiB';
   }
-  function showBrowserStorageReport(body) {
+  async function showBrowserStorageReport(body) {
     const output=body.querySelector('#blom-storage-report');
+    output.hidden=false;
     try {
       const report=browserStorageReport(localStorage);
+      const list=(rows,grouped)=>rows.map(row=>'<li>'+escapeHtml(row.label)+' — '+browserStorageSize(row.bytes)+(grouped?' ('+row.count+' entries)':'')+'</li>').join('');
       output.innerHTML='<p><strong>Estimated browser storage: '+browserStorageSize(report.total)+'</strong> across '+report.rows.length+' entries.</p>'+
-        '<p>Sizes use two bytes per character and are estimates. The browser limit and remaining space are not available here. PDA native storage is separate. Unknown entry names are hidden for privacy; entries are not deleted.</p>'+
-        (report.rows.length ? '<ol>'+report.rows.slice(0,30).map(row=>'<li>'+escapeHtml(row.label)+' — '+browserStorageSize(row.bytes)+'</li>').join('')+'</ol>' : '<p>No browser storage entries found.</p>')+
-        (report.rows.length>30?'<p>Showing the 30 largest entries; the total includes all entries.</p>':'');
+        '<p>Sizes estimate two bytes per character. The browser limit and remaining space are unknown. This report reads only; nothing is deleted or uploaded.</p>'+
+        '<p>Other entries show at most three letters per word; numbers are hidden. Similar previews are grouped and may combine unrelated keys. Names suggest a pattern, not ownership.</p>'+
+        '<p><strong>Largest entries</strong></p>'+(report.rows.length?'<ol>'+list(report.rows.slice(0,15),false)+'</ol>':'<p>No browser storage entries found.</p>')+
+        '<p><strong>Largest groups by total size</strong></p>'+(report.groups.length?'<ol>'+list(report.groups.slice(0,15),true)+'</ol>':'')+
+        '<p>Showing up to 15 entries and 15 groups; totals include all entries.</p>'+
+        '<p class="blom-storage-native">Checking Manager PDA native storage…</p>';
     } catch (_) {
       output.textContent='Browser storage could not be read on this device.';
+      return;
     }
-    output.hidden=false;
+    const nativeLine=output.querySelector('.blom-storage-native');
+    try {
+      const native=typeof PDA_storage!=='undefined'?PDA_storage:window.PDA_storage;
+      if (!native || typeof native.usage!=='function') { nativeLine.textContent='Manager PDA native storage usage is unavailable.';return; }
+      const usage=await native.usage();
+      if (!Number.isFinite(usage?.used) || !Number.isFinite(usage?.quota) || usage.used<0 || usage.quota<=0) throw new Error('Invalid usage');
+      nativeLine.textContent='Manager PDA native storage: '+browserStorageSize(usage.used)+' / '+browserStorageSize(usage.quota)+'. Other scripts have separate native storage.';
+    } catch (_) { nativeLine.textContent='Manager PDA native storage usage is unavailable.'; }
   }
 
   function renderData(body) {
