@@ -1,5 +1,5 @@
 {
-  "source_commit": "9816ec4df134f4b2333ea9f4f58b014aede43cdf",
+  "source_commit": "bd67e1318a0eeb5ec5145fd04423cd3af5aa31ac",
   "scripts": [
     {
       "file": "manager.user.js",
