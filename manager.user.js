@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.55
+// @version      1.9.56
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -8802,13 +8802,18 @@
     }, 30000);
   }
 
-  // Unknown key fragments are truncated and digits masked; never show stored values.
-  // Pattern grouping is approximate and does not prove who owns a key.
+  // Only key names and sizes leave this report; never include storage values.
+  // Mask identifiers and common secret-bearing names; review before sharing.
   function browserStorageKeyPattern(key) {
-    const parts=key.match(/[a-zA-Z]+|[0-9]+/g) || [];
-    const preview=parts.slice(0,8).map(part => /^\d+$/.test(part) ? '#' :
-      (part.length>3 ? part.slice(0,3).toLowerCase()+'…' : part.toLowerCase())).join(' · ');
-    return preview ? preview+(parts.length>8?' · …':'') : '(symbols only)';
+    if (/api.?key|access.?token|refresh.?token|secret|password|credential|authorization|session|bearer/i.test(key)) return '[sensitive key name hidden]';
+    let result=String(key).replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi,'[email]')
+      .replace(/https?:\/\/[^\s]+/gi,'[url]')
+      .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi,'[id]')
+      .replace(/[A-Za-z0-9+\/=]{20,}/g,part=>/^[a-z]{1,32}$/i.test(part)?part:'[long token]')
+      .replace(/\d+/g,'#')
+      .replace(/[\x00-\x1f\x7f]/g,'?');
+    if (result.length>160) result=result.slice(0,160)+'…';
+    return result || '[empty key]';
   }
   function browserStorageReport(store) {
     const known = {
@@ -8837,10 +8842,12 @@
       if (key===null) continue;
       const value=store.getItem(key);
       if (value===null) continue;
-      const label=known[key] || families.find(([pattern])=>pattern.test(key))?.[1] || 'Other: '+browserStorageKeyPattern(key);
+      const keyPattern=browserStorageKeyPattern(key);
+      const meaning=known[key] || families.find(([pattern])=>pattern.test(key))?.[1] || '';
+      const label=meaning ? meaning+' ('+keyPattern+')' : keyPattern;
       const bytes=(key.length+value.length)*2;
-      rows.push({label,bytes});
-      const group=groups.get(label) || {label,count:0,bytes:0};
+      rows.push({label,keyPattern,bytes});
+      const group=groups.get(label) || {label,keyPattern,count:0,bytes:0};
       group.count++;group.bytes+=bytes;groups.set(label,group);
     }
     rows.sort((a,b)=>b.bytes-a.bytes);
@@ -8860,10 +8867,10 @@
       const list=(rows,grouped)=>rows.map(row=>'<li>'+escapeHtml(row.label)+' — '+browserStorageSize(row.bytes)+(grouped?' ('+row.count+' entries)':'')+'</li>').join('');
       output.innerHTML='<p><strong>Estimated browser storage: '+browserStorageSize(report.total)+'</strong> across '+report.rows.length+' entries.</p>'+
         '<p>Sizes estimate two bytes per character. The browser limit and remaining space are unknown. This report reads only; nothing is deleted or uploaded.</p>'+
-        '<p>Other entries show at most three letters per word; numbers are hidden. Similar previews are grouped and may combine unrelated keys. Names suggest a pattern, not ownership.</p>'+
+        '<p>Key names are masked for identifiers and likely secrets. Masking cannot guarantee privacy: review the inventory before sharing. Similar names may be grouped; names do not prove ownership.</p>'+
         '<p><strong>Largest entries</strong></p>'+(report.rows.length?'<ol>'+list(report.rows.slice(0,15),false)+'</ol>':'<p>No browser storage entries found.</p>')+
         '<p><strong>Largest groups by total size</strong></p>'+(report.groups.length?'<ol>'+list(report.groups.slice(0,15),true)+'</ol>':'')+
-        '<p>Showing up to 15 entries and 15 groups; totals include all entries.</p>'+
+        '<p>Showing up to 15 entries and 15 groups; the downloadable inventory includes all entries and sizes, with no stored values.</p>'+
         '<p class="blom-storage-native">Checking Manager PDA native storage…</p>';
     } catch (_) {
       output.textContent='Browser storage could not be read on this device.';
@@ -8877,6 +8884,25 @@
       if (!Number.isFinite(usage?.used) || !Number.isFinite(usage?.quota) || usage.used<0 || usage.quota<=0) throw new Error('Invalid usage');
       nativeLine.textContent='Manager PDA native storage: '+browserStorageSize(usage.used)+' / '+browserStorageSize(usage.quota)+'. Other scripts have separate native storage.';
     } catch (_) { nativeLine.textContent='Manager PDA native storage usage is unavailable.'; }
+  }
+
+  function downloadBrowserStorageInventory(body) {
+    const output=body.querySelector('#blom-storage-report');
+    try {
+      const report=browserStorageReport(localStorage);
+      // Explicit allowlist: never serialize values or arbitrary storage properties.
+      const inventory={schema:'black-ledger-storage-inventory-v1',createdAt:new Date().toISOString(),
+        estimatedTotalBytes:report.total,entryCount:report.rows.length,
+        entries:report.rows.map(row=>({name:row.keyPattern,estimatedBytes:row.bytes})),
+        groups:report.groups.map(row=>({name:row.keyPattern,count:row.count,estimatedBytes:row.bytes}))};
+      const blob=new Blob([JSON.stringify(inventory,null,2)],{type:'application/json'});
+      const url=URL.createObjectURL(blob),link=document.createElement('a');
+      link.href=url;link.download='torn-browser-storage-inventory.json';
+      document.body.appendChild(link);link.click();link.remove();
+      setTimeout(()=>URL.revokeObjectURL(url),60000);
+    } catch (_) {
+      output.hidden=false;output.textContent='Could not create the browser storage inventory on this device.';
+    }
   }
 
   function renderData(body) {
@@ -8971,6 +8997,7 @@
         </button>
 
         <button id="blom-storage-report-button" type="button">Show browser storage report</button>
+        <button id="blom-storage-download" type="button">Download full storage inventory</button>
         <div id="blom-storage-report" class="blom-storage-report" aria-live="polite" hidden></div>
 
         <button id="blom-cpr-test" type="button">Test TornStats CPR (read-only)</button>
@@ -9043,6 +9070,7 @@
     mountScriptPresence(body);
 
     body.querySelector('#blom-storage-report-button').addEventListener('click',()=>showBrowserStorageReport(body));
+    body.querySelector('#blom-storage-download').addEventListener('click',()=>downloadBrowserStorageInventory(body));
 
     body
       .querySelector(
@@ -11448,10 +11476,10 @@
       #${PANEL_ID} .blom-diagnostic-actions button:focus-visible,#${PANEL_ID} .blom-planner-diagnostic-result textarea:focus-visible{outline:2px solid #ffe39c!important;outline-offset:2px!important}
       #${PANEL_ID} .blom-diagnostic-actions button:disabled{color:#d3dde5!important;-webkit-text-fill-color:#d3dde5!important;background:#374b59!important;border-color:#708694!important;opacity:1!important}
       #${PANEL_ID} .blom-planner-diagnostic-result textarea{display:block!important;box-sizing:border-box!important;width:100%!important;max-width:100%!important;min-height:180px!important;padding:9px!important;background:#101d25!important;color:#eef7ff!important;-webkit-text-fill-color:#eef7ff!important;border:1px solid #6b8a9d!important;white-space:pre-wrap!important;font:12px/1.5 monospace!important}
-      #${PANEL_ID} #blom-storage-report-button{color:#eef7ff!important;-webkit-text-fill-color:#eef7ff!important;background:#245b7c!important;border:1px solid #67b7e4!important;min-height:44px!important;white-space:normal!important}
-      #${PANEL_ID} #blom-storage-report-button:hover{background:#307395!important}
-      #${PANEL_ID} #blom-storage-report-button:focus-visible{outline:2px solid #ffe39c!important;outline-offset:2px!important}
-      #${PANEL_ID} #blom-storage-report-button:disabled{color:#d3dde5!important;-webkit-text-fill-color:#d3dde5!important;background:#374b59!important;border-color:#708694!important;opacity:1!important}
+      #${PANEL_ID} #blom-storage-report-button,#${PANEL_ID} #blom-storage-download{color:#eef7ff!important;-webkit-text-fill-color:#eef7ff!important;background:#245b7c!important;border:1px solid #67b7e4!important;min-height:44px!important;white-space:normal!important}
+      #${PANEL_ID} #blom-storage-report-button:hover,#${PANEL_ID} #blom-storage-download:hover{background:#307395!important}
+      #${PANEL_ID} #blom-storage-report-button:focus-visible,#${PANEL_ID} #blom-storage-download:focus-visible{outline:2px solid #ffe39c!important;outline-offset:2px!important}
+      #${PANEL_ID} #blom-storage-report-button:disabled,#${PANEL_ID} #blom-storage-download:disabled{color:#d3dde5!important;-webkit-text-fill-color:#d3dde5!important;background:#374b59!important;border-color:#708694!important;opacity:1!important}
       #${PANEL_ID} .blom-storage-report[hidden]{display:none!important}
       #${PANEL_ID} .blom-storage-report:not([hidden]){display:block!important;box-sizing:border-box!important;width:100%!important;padding:12px!important;color:#eef7ff!important;-webkit-text-fill-color:#eef7ff!important;background:#1d2c35!important;border:1px solid #67b7e4!important;border-radius:8px!important;overflow-wrap:anywhere!important}
       #${PANEL_ID} .blom-storage-report p,#${PANEL_ID} .blom-storage-report strong,#${PANEL_ID} .blom-storage-report li{color:#eef7ff!important;-webkit-text-fill-color:#eef7ff!important}
