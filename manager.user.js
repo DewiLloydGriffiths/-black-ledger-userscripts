@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Black Ledger OC Manager
 // @namespace    https://www.torn.com/
-// @version      1.9.56
+// @version      1.9.57
 // @description  Leadership companion for Black Ledger OC Smart Role Targets. Planner with selectable crime levels, available-now assignments and spawn advice, with personal-message preparation. Launcher is restricted to OC pages; it also captures anonymous completed OC history.
 // @author       Black Ledger
 // @match        https://www.torn.com/factions.php*
@@ -8886,8 +8886,15 @@
     } catch (_) { nativeLine.textContent='Manager PDA native storage usage is unavailable.'; }
   }
 
-  function downloadBrowserStorageInventory(body) {
-    const output=body.querySelector('#blom-storage-report');
+  async function downloadBrowserStorageInventory(body) {
+    const output=body.querySelector('#blom-storage-export-result');
+    output.hidden=false;
+    output.innerHTML='<strong>Storage inventory</strong><p class="blom-storage-export-status" role="status" aria-live="polite">Preparing inventory…</p>'+
+      '<p>If sharing or downloading does not work, copy the inventory below. Review names before sharing; stored values are not included.</p>'+
+      '<div class="blom-diagnostic-actions"><button type="button" class="blom-storage-copy">Copy inventory</button></div>'+
+      '<textarea readonly rows="8" aria-label="Masked storage inventory"></textarea>';
+    const status=output.querySelector('.blom-storage-export-status');
+    const area=output.querySelector('textarea');
     try {
       const report=browserStorageReport(localStorage);
       // Explicit allowlist: never serialize values or arbitrary storage properties.
@@ -8895,13 +8902,37 @@
         estimatedTotalBytes:report.total,entryCount:report.rows.length,
         entries:report.rows.map(row=>({name:row.keyPattern,estimatedBytes:row.bytes})),
         groups:report.groups.map(row=>({name:row.keyPattern,count:row.count,estimatedBytes:row.bytes}))};
-      const blob=new Blob([JSON.stringify(inventory,null,2)],{type:'application/json'});
-      const url=URL.createObjectURL(blob),link=document.createElement('a');
-      link.href=url;link.download='torn-browser-storage-inventory.json';
-      document.body.appendChild(link);link.click();link.remove();
-      setTimeout(()=>URL.revokeObjectURL(url),60000);
+      const text=JSON.stringify(inventory,null,2),filename='torn-browser-storage-inventory.json';
+      area.value=text;
+      const bridge=window.flutter_inappwebview || (typeof unsafeWindow!=='undefined' && unsafeWindow.flutter_inappwebview);
+      output.querySelector('.blom-storage-copy').addEventListener('click',async()=>{
+        try {
+          if(bridge && typeof bridge.callHandler==='function') await bridge.callHandler('copyToClipboard',text);
+          else if(navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+          else throw new Error('Clipboard unavailable');
+          status.textContent='Inventory copied. Paste it into a file or chat after reviewing the names.';
+        } catch (_) {
+          area.focus();area.select();area.setSelectionRange(0,area.value.length);
+          status.textContent='Inventory selected. Use your device Copy command.';
+        }
+      });
+      if(bridge && typeof bridge.callHandler==='function') {
+        status.textContent='Opening the Torn PDA share sheet…';
+        try {
+          const base64Data=btoa(unescape(encodeURIComponent(text)));
+          const result=await bridge.callHandler('shareFile',{base64Data,fileName:filename});
+          if(result?.status!=='success') throw new Error('Share unavailable');
+          status.textContent='Share sheet closed. Attach the saved file here, or copy the inventory below.';
+        } catch (_) { status.textContent='Could not open the share sheet. Copy the inventory below instead.'; }
+      } else {
+        const blob=new Blob([text],{type:'application/json'});
+        const url=URL.createObjectURL(blob),link=document.createElement('a');
+        link.href=url;link.download=filename;document.body.appendChild(link);link.click();link.remove();
+        setTimeout(()=>URL.revokeObjectURL(url),60000);
+        status.textContent='Download requested. If no file appears, copy the inventory below.';
+      }
     } catch (_) {
-      output.hidden=false;output.textContent='Could not create the browser storage inventory on this device.';
+      status.textContent='Could not create the browser storage inventory on this device.';
     }
   }
 
@@ -8997,8 +9028,9 @@
         </button>
 
         <button id="blom-storage-report-button" type="button">Show browser storage report</button>
-        <button id="blom-storage-download" type="button">Download full storage inventory</button>
+        <button id="blom-storage-download" type="button">Share / download full storage inventory</button>
         <div id="blom-storage-report" class="blom-storage-report" aria-live="polite" hidden></div>
+        <section id="blom-storage-export-result" class="blom-planner-diagnostic-result" hidden></section>
 
         <button id="blom-cpr-test" type="button">Test TornStats CPR (read-only)</button>
 
@@ -11468,6 +11500,7 @@
       #${PANEL_ID} .blom-release-start>details>summary{box-sizing:border-box!important;min-height:44px!important;padding:8px!important;color:#eef7ff!important;-webkit-text-fill-color:#eef7ff!important;background:#20303a!important;border:1px solid #607f92!important}
       #${PANEL_ID} .blom-release-start>details>summary:hover{background:#304958!important}
       #${PANEL_ID} .blom-release-start>details>summary:focus-visible{outline:2px solid #ffe39c!important;outline-offset:2px!important}
+      #${PANEL_ID} #blom-storage-export-result[hidden]{display:none!important}
       #${PANEL_ID} .blom-planner-diagnostic-result{display:block!important;box-sizing:border-box!important;width:100%!important;margin:10px 0!important;padding:12px!important;color:#eef7ff!important;-webkit-text-fill-color:#eef7ff!important;background:#1d2c35!important;border:1px solid #67b7e4!important;border-radius:8px!important;overflow-wrap:anywhere!important}
       #${PANEL_ID} .blom-planner-diagnostic-result p,#${PANEL_ID} .blom-planner-diagnostic-result strong{color:#eef7ff!important;-webkit-text-fill-color:#eef7ff!important}
       #${PANEL_ID} .blom-diagnostic-actions{display:flex!important;gap:8px!important;flex-wrap:wrap!important;margin:10px 0!important}
